@@ -752,6 +752,10 @@ public class RunSimulator
                     return Error($"Unknown room type: {roomType}");
             }
 
+            // Same reset select_map_node does: without it the previous fight's
+            // unanswered card reward is reported instead of this room, and a fight
+            // after a finished one generates no rewards.
+            ResetRoomTracking(runState.Players[0]);
             RunManager.Instance.EnterRoom(room).GetAwaiter().GetResult();
             _syncCtx.Pump();
             WaitForActionExecutor();
@@ -1299,12 +1303,15 @@ public class RunSimulator
         catch { return null; }
     }
 
-    private Dictionary<string, object?> DoMapSelect(Player player, Dictionary<string, object?>? args)
+    /// <summary>
+    /// Forget the previous room's rewards and event progress before entering a new one.
+    /// Every way into a room must call this: DetectDecisionPoint reports a pending card
+    /// reward ahead of the current room, and DetectPostCombatState skips reward generation
+    /// once _rewardsProcessed is set, so a room entered without it either shows the last
+    /// fight's card reward over the new fight or gives the new fight no rewards at all.
+    /// </summary>
+    private void ResetRoomTracking(Player player)
     {
-        if (args == null || !args.ContainsKey("col") || !args.ContainsKey("row"))
-            return Error("select_map_node requires 'col' and 'row'");
-
-        // Reset tracking for new room
         _rewardsProcessed = false;
         _pendingCardReward = null;
         _pendingSpecialReward = null;
@@ -1318,6 +1325,14 @@ public class RunSimulator
         _lastEventOptionCount = 0;
         _pendingRewards = null;
         _lastKnownHp = player.Creature?.CurrentHp ?? 0;
+    }
+
+    private Dictionary<string, object?> DoMapSelect(Player player, Dictionary<string, object?>? args)
+    {
+        if (args == null || !args.ContainsKey("col") || !args.ContainsKey("row"))
+            return Error("select_map_node requires 'col' and 'row'");
+
+        ResetRoomTracking(player);
 
         var col = Convert.ToInt32(args["col"]);
         var row = Convert.ToInt32(args["row"]);
@@ -1371,6 +1386,11 @@ public class RunSimulator
                     var enemies = state.Enemies.Where(e => e != null && e.IsAlive).ToList();
                     if (targetIndex >= 0 && targetIndex < enemies.Count)
                         target = enemies[targetIndex];
+                    else
+                        // An explicit index the caller got wrong must not fall through to
+                        // the single-enemy auto-target below and land on someone else.
+                        return Error($"target_index {targetIndex} is out of range: " +
+                                     $"{enemies.Count} enemies alive (indices are over alive enemies).");
                 }
             }
             // No target_index given: only auto-target when the choice is unambiguous
@@ -2123,6 +2143,10 @@ public class RunSimulator
                     var enemies = combatState.Enemies.Where(e => e != null && e.IsAlive).ToList();
                     if (targetIdx >= 0 && targetIdx < enemies.Count)
                         target = enemies[targetIdx];
+                    else
+                        // Same rule as play_card: a bad explicit index is an error, not a retarget.
+                        return Error($"target_index {targetIdx} is out of range: " +
+                                     $"{enemies.Count} enemies alive (indices are over alive enemies).");
                 }
             }
             // Same single-enemy rule as play_card: only auto-target when unambiguous (#79).
