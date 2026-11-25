@@ -48,7 +48,32 @@ public struct Vector2I
     public int X;
     public int Y;
     public Vector2I(int x, int y) { X = x; Y = y; }
+
+    // Vector2 carries the whole family; Vector2I had only Zero, and the missing
+    // `One` threw MissingMethodException inside the task running an event option
+    // -- which is why Crystal Sphere charged its 64 gold and then never finished,
+    // trapping a greedy policy in the room until the step cap.
     public static Vector2I Zero { get; } = new(0, 0);
+    public static Vector2I One { get; } = new(1, 1);
+    public static Vector2I Up { get; } = new(0, -1);
+    public static Vector2I Down { get; } = new(0, 1);
+    public static Vector2I Left { get; } = new(-1, 0);
+    public static Vector2I Right { get; } = new(1, 0);
+    public static Vector2I MinValue { get; } = new(int.MinValue, int.MinValue);
+    public static Vector2I MaxValue { get; } = new(int.MaxValue, int.MaxValue);
+
+    public static Vector2I operator +(Vector2I a, Vector2I b) => new(a.X + b.X, a.Y + b.Y);
+    public static Vector2I operator -(Vector2I a, Vector2I b) => new(a.X - b.X, a.Y - b.Y);
+    public static Vector2I operator *(Vector2I a, int b) => new(a.X * b, a.Y * b);
+    public static Vector2I operator *(int a, Vector2I b) => new(a * b.X, a * b.Y);
+    public static Vector2I operator *(Vector2I a, Vector2I b) => new(a.X * b.X, a.Y * b.Y);
+    public static Vector2I operator /(Vector2I a, int b) => new(a.X / b, a.Y / b);
+    public static Vector2I operator -(Vector2I v) => new(-v.X, -v.Y);
+    public static bool operator ==(Vector2I a, Vector2I b) => a.X == b.X && a.Y == b.Y;
+    public static bool operator !=(Vector2I a, Vector2I b) => !(a == b);
+    public override bool Equals(object? obj) => obj is Vector2I v && this == v;
+    public override int GetHashCode() => HashCode.Combine(X, Y);
+    public override string ToString() => $"({X}, {Y})";
     public static implicit operator Vector2(Vector2I v) => new(v.X, v.Y);
 }
 
@@ -56,7 +81,20 @@ public struct Vector3
 {
     public float X, Y, Z;
     public static Vector3 Zero { get; } = new(0, 0, 0);
+    public static Vector3 One { get; } = new(1, 1, 1);
+    public static Vector3 Up { get; } = new(0, 1, 0);
+    public static Vector3 Down { get; } = new(0, -1, 0);
+    public static Vector3 Left { get; } = new(-1, 0, 0);
+    public static Vector3 Right { get; } = new(1, 0, 0);
+    public static Vector3 Forward { get; } = new(0, 0, -1);
+    public static Vector3 Back { get; } = new(0, 0, 1);
     public Vector3(float x, float y, float z) { X = x; Y = y; Z = z; }
+
+    public static Vector3 operator +(Vector3 a, Vector3 b) => new(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+    public static Vector3 operator -(Vector3 a, Vector3 b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+    public static Vector3 operator *(Vector3 a, float b) => new(a.X * b, a.Y * b, a.Z * b);
+    public static Vector3 operator /(Vector3 a, float b) => new(a.X / b, a.Y / b, a.Z / b);
+    public override string ToString() => $"({X}, {Y}, {Z})";
 }
 
 public struct Color
@@ -148,4 +186,100 @@ public static class Mathf
     }
     public static bool IsEqualApprox(float a, float b) => MathF.Abs(a - b) < Epsilon;
     public static float Snapped(float value, float step) => step != 0 ? MathF.Round(value / step) * step : value;
+
+    // A stub gap here is not a missing feature, it is a dead combat: the game's
+    // turn loop runs on a task, a MissingMethodException kills that task, and the
+    // combat is then stuck in progress with no play phase to return to -- which
+    // end_turn can only escape by forcing a game_over. Phantasmal Gardeners was
+    // unwinnable for want of Mathf.Log. Semantics follow Godot's own, so a value
+    // the game computes here is the value it would compute in the real build.
+    public static float Log(float s) => MathF.Log(s);
+    public static double Log(double s) => Math.Log(s);
+    public static float Exp(float s) => MathF.Exp(s);
+    public static double Exp(double s) => Math.Exp(s);
+    public static float Asin(float s) => MathF.Asin(s);
+    public static float Acos(float s) => MathF.Acos(s);
+    public static float Atan(float s) => MathF.Atan(s);
+    public static float Atan2(float y, float x) => MathF.Atan2(y, x);
+    public static float Sinh(float s) => MathF.Sinh(s);
+    public static float Cosh(float s) => MathF.Cosh(s);
+    public static float Tanh(float s) => MathF.Tanh(s);
+    public static int Abs(int s) => Math.Abs(s);
+    public static double Abs(double s) => Math.Abs(s);
+    public static int Sign(int s) => Math.Sign(s);
+    public static double Clamp(double value, double min, double max) => Math.Clamp(value, min, max);
+    public static double Min(double a, double b) => Math.Min(a, b);
+    public static double Max(double a, double b) => Math.Max(a, b);
+    public static double Lerp(double from, double to, double weight) => from + (to - from) * weight;
+    public static double Floor(double s) => Math.Floor(s);
+    public static double Ceil(double s) => Math.Ceiling(s);
+    public static double Round(double s) => Math.Round(s);
+    public static double Sqrt(double s) => Math.Sqrt(s);
+    public static double Pow(double @base, double exp) => Math.Pow(@base, exp);
+    public static bool IsZeroApprox(float s) => MathF.Abs(s) < Epsilon;
+    public static bool IsNaN(float s) => float.IsNaN(s);
+    public static bool IsInf(float s) => float.IsInfinity(s);
+    public static bool IsFinite(float s) => float.IsFinite(s);
+    public static bool IsFinite(double s) => double.IsFinite(s);
+    public static float Fmod(float a, float b) => a % b;
+    public static int PosMod(int a, int b)
+    {
+        int value = a % b;
+        if ((value < 0 && b > 0) || (value > 0 && b < 0))
+            value += b;
+        return value;
+    }
+    public static float PosMod(float a, float b)
+    {
+        float value = a % b;
+        if ((value < 0 && b > 0) || (value > 0 && b < 0))
+            value += b;
+        return value;
+    }
+    public static float InverseLerp(float from, float to, float weight) =>
+        (weight - from) / (to - from);
+    public static float LerpAngle(float from, float to, float weight)
+    {
+        float difference = (to - from) % Tau;
+        float distance = ((2 * difference) % Tau) - difference;
+        return from + distance * weight;
+    }
+    public static float MoveToward(float from, float to, float delta) =>
+        MathF.Abs(to - from) <= delta ? to : from + MathF.Sign(to - from) * delta;
+    public static float SmoothStep(float from, float to, float x)
+    {
+        if (IsEqualApprox(from, to)) return from;
+        float s = Math.Clamp((x - from) / (to - from), 0f, 1f);
+        return s * s * (3f - 2f * s);
+    }
+    public static float Wrap(float value, float min, float max)
+    {
+        float range = max - min;
+        return IsZeroApprox(range) ? min : min + ((((value - min) % range) + range) % range);
+    }
+    public static int Wrap(int value, int min, int max)
+    {
+        int range = max - min;
+        return range == 0 ? min : min + ((((value - min) % range) + range) % range);
+    }
+    public static float WrapAngle(float value) => Wrap(value, -Pi, Pi);
+    public static float PingPong(float value, float length) =>
+        length != 0f ? MathF.Abs(Fmod(value - length, length * 2f) - length) : 0f;
+    public static int NearestPo2(int value)
+    {
+        if (value <= 0) return 0;
+        value--;
+        value |= value >> 1;
+        value |= value >> 2;
+        value |= value >> 4;
+        value |= value >> 8;
+        value |= value >> 16;
+        return value + 1;
+    }
+    public static bool IsEqualApprox(double a, double b) => Math.Abs(a - b) < Epsilon;
+    // Audio volume conversions, per Godot's own definitions.
+    public static float LinearToDb(float linear) => MathF.Log(linear) * 8.6858896f;
+    public static double LinearToDb(double linear) => Math.Log(linear) * 8.6858896;
+    public static float DbToLinear(float db) => MathF.Exp(db * 0.11512925f);
+    public static double DbToLinear(double db) => Math.Exp(db * 0.11512925);
 }

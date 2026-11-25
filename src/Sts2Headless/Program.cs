@@ -143,6 +143,14 @@ class Program
                 return sim.ExecuteAction(action, actionArgs);
             }
 
+            case "reset":
+                return sim.ResetRun(
+                    cmd.TryGetProperty("character", out var rch) ? rch.GetString() ?? "Ironclad" : "Ironclad",
+                    cmd.TryGetProperty("ascension", out var rasc) ? rasc.GetInt32() : 0,
+                    cmd.TryGetProperty("seed", out var rs) ? rs.GetString() : null,
+                    cmd.TryGetProperty("lang", out var rlang) ? rlang.GetString() ?? "en" : "en"
+                );
+
             case "load_save":
             {
                 var savePath = cmd.TryGetProperty("path", out var sp) ? sp.GetString() : null;
@@ -175,6 +183,14 @@ class Program
                 var encounter = cmd.TryGetProperty("encounter", out var enc) ? enc.GetString() : null;
                 var eventId = cmd.TryGetProperty("event", out var ev) ? ev.GetString() : null;
                 return sim.EnterRoom(roomType, encounter, eventId);
+            }
+
+            case "apply_modifier":
+            {
+                var margs = new Dictionary<string, JsonElement>();
+                foreach (var prop in cmd.EnumerateObject())
+                    if (prop.Name != "cmd") margs[prop.Name] = prop.Value;
+                return sim.ApplyModifier(margs);
             }
 
             case "set_draw_order":

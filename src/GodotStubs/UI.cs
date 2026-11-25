@@ -9,6 +9,17 @@ public class CanvasItem : Node
     public virtual void Show() => Visible = true;
     public virtual void Hide() => Visible = false;
     public bool IsVisibleInTree() => Visible;
+    // Godot's C# bindings generate SetX/IsX accessors next to each property, and
+    // game code calls them directly: Crusher.AfterAddedToRoom() calls SetVisible,
+    // and without it the MissingMethodException aborts CombatManager.StartCombatInternal
+    // -- no creatures are added, combat "ends" at once, and the room walks straight
+    // to its rewards. That is what made the Kaiser Crab boss free.
+    public void SetVisible(bool visible) => Visible = visible;
+    public bool IsVisible() => Visible;
+    public void SetModulate(Color modulate) => Modulate = modulate;
+    public Color GetModulate() => Modulate;
+    public void SetSelfModulate(Color modulate) => SelfModulate = modulate;
+    public Color GetSelfModulate() => SelfModulate;
     public Tween CreateTween() => new Tween();
     public Rect2 GetViewportRect() => new Rect2(Vector2.Zero, new Vector2(1920, 1080));
 }
@@ -16,6 +27,15 @@ public class CanvasItem : Node
 // Control
 public class Control : CanvasItem
 {
+    // Controller-navigation neighbours. Layout code sets them, so the members
+    // have to exist for those bodies to be readable (NEventLayout.AddOptions).
+    public NodePath FocusNeighborLeft { get; set; } = new("");
+    public NodePath FocusNeighborRight { get; set; } = new("");
+    public NodePath FocusNeighborTop { get; set; } = new("");
+    public NodePath FocusNeighborBottom { get; set; } = new("");
+    public NodePath FocusNext { get; set; } = new("");
+    public NodePath FocusPrevious { get; set; } = new("");
+
     public enum FocusModeEnum { None, Click, All }
     public enum MouseFilterEnum { Stop, Pass, Ignore }
     public enum LayoutPreset { TopLeft, TopRight, BottomLeft, BottomRight, FullRect }
@@ -308,8 +328,42 @@ public class AudioStreamPlayer : Node
     }
     public AudioStream? Stream { get; set; }
     public float VolumeDb { get; set; }
+    // Godot 4.4 added VolumeLinear; the game's audio code sets it, and a body
+    // referencing a missing member cannot be JIT'd or Harmony-patched.
+    public float VolumeLinear { get; set; }
+    public float PitchScale { get; set; } = 1f;
+    public bool Playing { get; set; }
+    public StringName Bus { get; set; } = new("Master");
     public void Play(float fromPosition = 0) { }
     public void Stop() { }
+}
+
+// Audio bus server. Only the shape is needed: headless has no mixer. Godot 4
+// exposes the instance methods through AudioServer.Singleton, which is what the
+// game's volume setters use.
+public class AudioServerInstance : GodotObject
+{
+    public int GetBusIndex(StringName busName) => 0;
+    public int BusCount { get; set; } = 1;
+    public void SetBusVolumeDb(int busIdx, float volumeDb) { }
+    public void SetBusVolumeLinear(int busIdx, float volumeLinear) { }
+    public float GetBusVolumeDb(int busIdx) => 0f;
+    public float GetBusVolumeLinear(int busIdx) => 1f;
+    public void SetBusMute(int busIdx, bool enable) { }
+    public bool IsBusMute(int busIdx) => false;
+}
+
+public static class AudioServer
+{
+    public static AudioServerInstance Singleton { get; } = new();
+    public static int GetBusIndex(StringName busName) => 0;
+    public static int BusCount => 1;
+    public static void SetBusVolumeDb(int busIdx, float volumeDb) { }
+    public static void SetBusVolumeLinear(int busIdx, float volumeLinear) { }
+    public static float GetBusVolumeDb(int busIdx) => 0f;
+    public static float GetBusVolumeLinear(int busIdx) => 1f;
+    public static void SetBusMute(int busIdx, bool enable) { }
+    public static bool IsBusMute(int busIdx) => false;
 }
 
 // Input

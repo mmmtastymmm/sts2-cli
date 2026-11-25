@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 
 namespace Godot;
@@ -59,6 +60,9 @@ public struct Variant
     public static implicit operator Variant(float v) => new(v);
     public static implicit operator Variant(double v) => new(v);
     public static implicit operator Variant(string v) => new(v);
+    // NAudioManager.PlayOneShot passes a Dictionary<string, float> as a Variant
+    public static implicit operator Variant(Godot.Collections.Dictionary v) => new();
+    public static implicit operator Variant(Godot.Collections.Array v) => new();
     public static implicit operator Variant(StringName v) => new(v);
     public static implicit operator Variant(GodotObject v) => new(v);
     public static implicit operator Variant(Vector2 v) => new(v);
@@ -81,8 +85,33 @@ public struct Callable
     public static Callable From(Action action) => new(action);
     public static Callable From<T>(Action<T> action) => new(action);
     public static Callable From<T1, T2>(Action<T1, T2> action) => new(action);
+    public static Callable From<T1, T2, T3>(Action<T1, T2, T3> action) => new(action);
+    // Godot also exposes the Func family, and the game uses it: without these,
+    // constructing the Callable throws MissingMethodException inside whatever task
+    // is building it. That surfaced as an unobserved task exception in three
+    // encounters (Soul Nexus, Test Subject, Tunneler) -- survivable, since the
+    // fights were still won, but whatever the callback was for silently did not run.
+    public static Callable From<TResult>(Func<TResult> func) => new(func);
+    public static Callable From<T, TResult>(Func<T, TResult> func) => new(func);
+    public static Callable From<T1, T2, TResult>(Func<T1, T2, TResult> func) => new(func);
 
-    public void Call(params Variant[] args) => (_delegate as Action)?.Invoke();
+    public void Call(params Variant[] args)
+    {
+        if (_delegate is null) return;
+        // Was `_delegate as Action`, so a Callable built from anything else was a
+        // silent no-op when called.
+        if (_delegate.Method.GetParameters().Length == 0)
+        {
+            _delegate.DynamicInvoke();
+            return;
+        }
+        var boxed = new object?[args.Length];
+        for (int i = 0; i < args.Length; i++) boxed[i] = args[i];
+        try { _delegate.DynamicInvoke(boxed); }
+        catch (TargetParameterCountException) { }
+        catch (ArgumentException) { }
+    }
+
     public void CallDeferred(params Variant[] args) => Call(args);
 }
 

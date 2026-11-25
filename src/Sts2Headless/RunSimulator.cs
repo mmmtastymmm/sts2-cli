@@ -42,6 +42,17 @@ internal class InlineSynchronizationContext : SynchronizationContext
     private readonly Queue<(SendOrPostCallback, object?)> _queue = new();
     private bool _executing;
 
+    /// <summary>
+    /// Drop callbacks left over from a run that was torn down. Without this the
+    /// previous run's continuations execute inside the next one, which made an
+    /// otherwise identical seed diverge after a reset.
+    /// </summary>
+    public void Clear()
+    {
+        _queue.Clear();
+        _executing = false;
+    }
+
     public override void Post(SendOrPostCallback d, object? state)
     {
         if (_executing)
@@ -216,11 +227,64 @@ public class RunSimulator
     private readonly ManualResetEventSlim _combatEnded = new(false);
     private static readonly LocLookup _loc = new();
     private bool _eventOptionChosen;
+    private static bool _combatHooksInstalled;
+    private static bool _selectorInstalled;
     private int _lastEventOptionCount;
 
     // Pending rewards for card selection (populated after combat, before proceeding)
     private List<Reward>? _pendingRewards;
     private CardReward? _pendingCardReward;
+    // Card rewards still to be shown after the current one. A fight can drop
+    // several (Prayer Wheel, White Star); only the first used to be presented
+    // and the rest were silently lost.
+    private readonly Queue<CardReward> _queuedCardRewards = new();
+    // "Special" card rewards: one named card handed over after a fight (seen as
+    // ordinary class cards after normal fights, 20 times in 60 games). The game
+    // lets the player leave it, so it is a take-or-leave decision, shown as a
+    // one-card card_reward. This host used to drop them.
+    private MegaCrit.Sts2.Core.Rewards.SpecialCardReward? _pendingSpecialReward;
+    private readonly Queue<MegaCrit.Sts2.Core.Rewards.SpecialCardReward> _queuedSpecialRewards = new();
+    // Reward kinds this host met and has no way to present (reported on the
+    // next card_reward / map state so a client can see it happen).
+    private readonly List<string> _droppedRewardTypes = new();
+    // Potion rewards that arrived with every slot full. The game's reward screen
+    // lets the player discard a held potion and then take the new one (or leave
+    // it); auto-collecting, as this host did, silently dropped the reward.
+    private readonly List<MegaCrit.Sts2.Core.Rewards.PotionReward> _pendingPotionRewards = new();
+    // Opt-in (STS2_POTION_REWARD_DECISIONS=1): a client that does not know the
+    // `potion_reward` decision keeps the old auto-collect behaviour unchanged.
+    // The same question raised from inside an event (or anything else that
+    // offers rewards through the game's own reward set): the task offering the
+    // reward blocks on this until the client answers, exactly as an event card
+    // reward does on the card selector.
+    private ManualResetEventSlim? _potionWait;
+    private MegaCrit.Sts2.Core.Rewards.PotionReward? _offeredPotion;
+    private volatile bool _potionTake;
+    private static RunSimulator? _current;
+    private readonly int _mainThreadId = Environment.CurrentManagedThreadId;
+    private static readonly bool PotionRewardDecisions =
+        Environment.GetEnvironmentVariable("STS2_REWARD_DECISIONS") == "1"
+        || Environment.GetEnvironmentVariable("STS2_POTION_REWARD_DECISIONS") == "1";
+    // Relic rewards under the same switch: the game lets the player leave a
+    // relic, so it is a take-or-leave decision (`relic_reward`) after a fight,
+    // from an event's reward set, and at a treasure chest. Gold from the same
+    // reward list is collected only AFTER the relics are answered, so a gold
+    // bonus that arrives with them (Bowler Hat) applies to it.
+    private readonly List<MegaCrit.Sts2.Core.Rewards.RelicReward> _pendingRelicRewards = new();
+    private readonly List<Reward> _deferredGold = new();
+    private MegaCrit.Sts2.Core.Rewards.RelicReward? _offeredRelic;
+    private bool _treasureRelicPending;
+    // The Crystal Sphere event is a minigame on its own screen: a grid of covered
+    // tiles, a number of "divinations", and two tools (one tile, or a 3x3 block).
+    // There is no screen headless, so opening it threw and the event's options
+    // charged their price and did nothing. The game's own model plays the whole
+    // thing; the screen only forwards clicks. So the open call is intercepted,
+    // the model kept here, and the client clicks through `sphere_click`.
+    private static volatile MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame? _sphere;
+    private static bool SphereOpen => _sphere != null && _sphere.DivinationCount > 0;
+    internal static void SphereOpened(
+        MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame game) => _sphere = game;
+    private volatile bool _rewardWaitsAbandoned;
     private bool _rewardsProcessed;
     private int _goldBeforeCombat;
     private int _lastKnownHp;
@@ -228,12 +292,137 @@ public class RunSimulator
     // Pending bundle selection (Scroll Boxes: pick 1 of N packs)
     private IReadOnlyList<IReadOnlyList<CardModel>>? _pendingBundles;
     private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs;
+    // The background task a yielded selection is parked in (event option, shop
+    // purchase, rest-site option). A reset must join it: InlineSynchronizationContext
+    // runs continuations inline on the posting thread, so a task that resumes after
+    // teardown executes *concurrently* with the main loop, which surfaced as
+    // "Collection was modified" inside the next run's select_cards.
+    private Task? _parkedTask;
+
+    /// <summary>
+    /// Wait for the task a yielded selection was parked in, before reading any
+    /// state back out.
+    ///
+    /// Resolving the selector resumes that task, and because
+    /// InlineSynchronizationContext runs continuations inline on the posting
+    /// thread, it carries on mutating the room on a thread-pool thread while the
+    /// main thread serializes it -- which threw "Collection was modified" out of
+    /// EventChoiceState's options enumeration. WaitForActionExecutor does not
+    /// cover this: the task is game-level code, not a queued GameAction.
+    ///
+    /// Returns as soon as the task parks again on a fresh prompt: at that point
+    /// it is blocked, not mutating, and the new prompt is what we want to report.
+    /// </summary>
+    private void JoinParkedTask(int timeoutMs = 2000)
+    {
+        var parked = _parkedTask;
+        if (parked == null) return;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!parked.IsCompleted && sw.ElapsedMilliseconds < timeoutMs)
+        {
+            _syncCtx.Pump();
+            if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward
+                || _pendingBundles != null) return;
+            Thread.Sleep(2);
+        }
+        if (parked.IsCompleted)
+        {
+            _parkedTask = null;
+            try { _ = parked.Exception; } catch { }
+        }
+        else
+        {
+            Log($"Parked selection task still running after {timeoutMs}ms");
+        }
+    }
+
+    /// <summary>
+    /// Tear down the current run and start a new one in the same process.
+    ///
+    /// Without this a caller must respawn the engine per episode, because a
+    /// second StartRun fails with "State is already set." That costs a process
+    /// spawn plus a fresh ModelDb/localisation init per run, and on macOS the
+    /// churn of short-lived processes also drags XProtect in.
+    /// </summary>
+    public Dictionary<string, object?> ResetRun(string character, int ascension = 0,
+                                                string? seed = null, string lang = "en")
+    {
+        // Release any prompt the old run was blocked on, then give its background
+        // tasks a moment to unwind *before* tearing the run down. Skipping this
+        // left an abandoned task parked on a selector; it resumed after the next
+        // StartRun and ran the old run's logic against the new state, which
+        // surfaced as "No pending card selection" and occasional
+        // "Collection was modified" errors.
+        _cardSelector.Reset();
+        // Unblock an abandoned reward question, and keep the task that asked it
+        // from asking again on its way out: an event that hands over three
+        // potions would otherwise park its second question inside the NEXT run.
+        _rewardWaitsAbandoned = true;
+        _potionTake = false;
+        _potionWait?.Set();
+        var sphere = _sphere;
+        _sphere = null;
+        try { sphere?.ForceMinigameEnd(); } catch { }
+        var bundleTcs = _pendingBundleTcs;
+        _pendingBundleTcs = null;
+        bundleTcs?.TrySetCanceled();
+
+        var parked = _parkedTask;
+        _parkedTask = null;
+        if (parked != null)
+        {
+            for (int i = 0; i < 250 && !parked.IsCompleted; i++)
+            {
+                _syncCtx.Pump();
+                Thread.Sleep(2);
+            }
+            if (parked.IsCompleted) { try { _ = parked.Exception; } catch { } }
+            else Log("ResetRun: parked selection task did not unwind in 500ms");
+        }
+
+        for (int i = 0; i < 50; i++)
+        {
+            _syncCtx.Pump();
+            if (!RunManager.Instance.ActionExecutor.IsRunning) break;
+            Thread.Sleep(2);
+        }
+        try { RunManager.Instance.ActionExecutor.Cancel(); } catch { }
+        _syncCtx.Pump();
+
+        CleanUp();
+        _syncCtx.Clear();
+        _cardSelector.ClearAbandoned();
+        _rewardWaitsAbandoned = false;
+        _potionWait = null; _offeredPotion = null; _offeredRelic = null;
+
+        _turnStarted.Reset();
+        _combatEnded.Reset();
+        _pendingBundles = null;
+        _pendingRewards = null;
+        _pendingCardReward = null;
+        _pendingSpecialReward = null;
+        _pendingRelicRewards.Clear();
+        _deferredGold.Clear();
+        _treasureRelicPending = false;
+        _queuedSpecialRewards.Clear();
+        _queuedCardRewards.Clear();
+        _droppedRewardTypes.Clear();
+        _pendingPotionRewards.Clear();
+        _rewardsProcessed = false;
+        _eventOptionChosen = false;
+        _lastEventOptionCount = 0;
+        _goldBeforeCombat = 0;
+        _lastKnownHp = 0;
+
+        return StartRun(character, ascension, seed, lang);
+    }
 
     public Dictionary<string, object?> StartRun(string character, int ascension = 0, string? seed = null, string lang = "en")
     {
         try
         {
             _loc.Lang = lang;
+            _current = this;
             EnsureModelDbInitialized();
 
             var player = CreatePlayer(character);
@@ -267,8 +456,14 @@ public class RunSimulator
             Log("Run launched");
 
             // Register event handlers for combat turn transitions
-            CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
-            CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+            // Subscribe once per process: with `reset` reusing the simulator these
+            // would otherwise accumulate one handler per run.
+            if (!_combatHooksInstalled)
+            {
+                CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
+                CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+                _combatHooksInstalled = true;
+            }
 
             // Finalize starting relics
             RunManager.Instance.FinalizeStartingRelics().GetAwaiter().GetResult();
@@ -279,7 +474,14 @@ public class RunSimulator
             Log("Entered Act 0");
 
             // Register card selector for cards that need player choice
-            CardSelectCmd.UseSelector(_cardSelector);
+            // Register once per process. The selector instance is the same for the
+            // life of the simulator, and the game rejects a second registration
+            // ("A card selector is already active."), which is what blocked reuse.
+            if (!_selectorInstalled)
+            {
+                CardSelectCmd.UseSelector(_cardSelector);
+                _selectorInstalled = true;
+            }
             LocPatches._bundleSimRef = this;
 
             // Now we should be at the map — detect decision point
@@ -297,6 +499,17 @@ public class RunSimulator
         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
 
     /// <summary>Get the backing List&lt;T&gt; behind an IReadOnlyList property via reflection.</summary>
+    /// <summary>
+    /// The player's potion slots, including empty ones. `player.Potions` only
+    /// exposes the filled slots, so capacity (and whether a slot is free) is not
+    /// derivable from it -- 2 slots at higher ascensions, 3 normally.
+    /// </summary>
+    private static System.Collections.IList? PotionSlots(Player player)
+    {
+        return GetBackingList<PotionModel>(player, "_potionSlots") as System.Collections.IList
+            ?? GetBackingList<PotionModel?>(player, "_potionSlots") as System.Collections.IList;
+    }
+
     private static List<T>? GetBackingList<T>(object obj, string fieldName)
     {
         var field = obj.GetType().GetField(fieldName, NonPublic);
@@ -323,6 +536,10 @@ public class RunSimulator
             if (args.TryGetValue("gold", out var goldEl))
                 player.Gold = goldEl.GetInt32();
 
+            var added = new List<RelicModel>();
+            var pickupPending = new List<string>();
+            var pickupSkipped = new List<string>();
+            var pickupFailed = new Dictionary<string, string>();
             if (args.TryGetValue("relics", out var relicsEl))
             {
                 var list = GetBackingList<RelicModel>(player, "_relics");
@@ -334,7 +551,72 @@ public class RunSimulator
                         var id = rEl.GetString();
                         if (id == null) continue;
                         var model = ModelDb.GetById<RelicModel>(new ModelId("RELIC", id));
-                        if (model != null) list.Add(model.ToMutable());
+                        if (model == null) continue;
+                        // Owner must be set, exactly as the potion path does: relics are
+                        // hook listeners, and entering a room walks them via
+                        // RunState.IterateHookListeners -> RunState.Contains(model),
+                        // which NullRefs on an unowned relic and takes the run down
+                        // with it ("No run in progress" on every later command).
+                        var mutable = model.ToMutable();
+                        mutable.Owner = player;
+                        list.Add(mutable);
+                        added.Add(mutable);
+                    }
+                }
+            }
+            // Injecting a relic into the backing list skips RelicModel.AfterObtained,
+            // which is where a good share of relics do their whole job (the ones
+            // that grant gold, raise max HP, add a card, enchant something). Off
+            // by default so existing loadouts keep behaving as they did, and the
+            // sweeps ask for it explicitly.
+            // On by default. For a relic whose whole effect *is* its pickup --
+            // Potion Belt's slots (PlayerCmd.GainMaxPotionCount), the max-HP and
+            // gold relics -- injecting it into the backing list and skipping
+            // AfterObtained hands the player a cosmetic relic, so every loadout
+            // built with set_player was quietly weaker than it looked. Pass
+            // trigger_pickups:false to get the old behaviour.
+            bool runPickups = !args.TryGetValue("trigger_pickups", out var tpEl)
+                              || tpEl.ValueKind != System.Text.Json.JsonValueKind.False;
+            if (added.Count > 0 && runPickups)
+            {
+                foreach (var relic in added)
+                {
+                    // These five never return, even when pumped and given 70 s:
+                    // their pickup opens a card prompt that cannot be answered
+                    // while set_player is still running, so firing them wedges
+                    // the engine. Skipped and reported rather than silently
+                    // hung; the fix is the parked-task pattern used for events.
+                    if (PickupHazards.Contains(relic.Id.Entry))
+                    {
+                        pickupSkipped.Add(relic.Id.Entry);
+                        continue;
+                    }
+                    try
+                    {
+                        // Never block on this task. A pickup that opens a card
+                        // selection (Empty Cage removes a card, Dolly's Mirror
+                        // duplicates one, Astrolabe transforms three) cannot
+                        // complete until someone answers the prompt, so
+                        // GetResult() deadlocks until the client times out.
+                        // Pump instead, and hand the pending prompt back.
+                        var task = relic.AfterObtained();
+                        _syncCtx.Pump();
+                        for (int i = 0; i < 25 && !task.IsCompleted
+                                        && !SelectionPending(); i++)
+                        {
+                            _syncCtx.Pump();
+                            Thread.Sleep(2);
+                        }
+                        if (!task.IsCompleted)
+                            pickupPending.Add(relic.Id.Entry);
+                        else if (task.IsFaulted)
+                            pickupFailed[relic.Id.Entry] =
+                                task.Exception?.GetBaseException().Message ?? "faulted";
+                    }
+                    catch (Exception ex)
+                    {
+                        pickupFailed[relic.Id.Entry] = ex.Message;
+                        Log($"relic pickup {relic.Id.Entry} threw: {ex.Message}");
                     }
                 }
             }
@@ -349,10 +631,33 @@ public class RunSimulator
                 {
                     var id = cEl.GetString();
                     if (id == null) continue;
+                    // "BASH+" (once) or "BASH+2" (twice): replay a real deck's
+                    // upgrades. Without this every injected deck is fully
+                    // un-upgraded, so a loadout copied out of a real run is
+                    // quietly weaker than the deck it was copied from -- and any
+                    // "was this deck strong enough to win?" test built on
+                    // set_player is biased toward "no" before it starts.
+                    int upgrades = 0;
+                    int plus = id.IndexOf('+');
+                    if (plus >= 0)
+                    {
+                        var suffix = id.Substring(plus + 1);
+                        upgrades = suffix.Length == 0 ? 1
+                                 : (int.TryParse(suffix, out var lvl) ? lvl : 1);
+                        id = id.Substring(0, plus);
+                    }
                     var canonical = ModelDb.GetById<CardModel>(new ModelId("CARD", id));
                     if (canonical != null)
                     {
                         var card = _runState.CreateCard(canonical, player);
+                        // The engine's own idiom for replicating an upgrade level
+                        // (GetUpgradedInfo, and the shop-stats path): one
+                        // UpgradeInternal + FinalizeUpgradeInternal per level.
+                        for (int u = 0; u < upgrades && card.IsUpgradable; u++)
+                        {
+                            card.UpgradeInternal();
+                            card.FinalizeUpgradeInternal();
+                        }
                         player.Deck.AddInternal(card, silent: true);
                     }
                 }
@@ -392,6 +697,11 @@ public class RunSimulator
             {
                 ["type"] = "ok",
                 ["player"] = PlayerSummary(player),
+                // What the relic pickups did, so a caller is never silently
+                // handed a loadout weaker than the one it asked for.
+                ["pickup_pending"] = pickupPending.Count > 0 ? pickupPending : null,
+                ["pickup_skipped"] = pickupSkipped.Count > 0 ? pickupSkipped : null,
+                ["pickup_failed"] = pickupFailed.Count > 0 ? pickupFailed : null,
             };
         }
         catch (Exception ex) { return ErrorWithTrace("SetPlayer failed", ex); }
@@ -496,6 +806,7 @@ public class RunSimulator
         try
         {
             _loc.Lang = lang;
+            _current = this;
             EnsureModelDbInitialized();
 
             Log("Loading save file...");
@@ -520,9 +831,22 @@ public class RunSimulator
             RunManager.Instance.SetUpSavedSingleplayer(_runState, save).GetAwaiter().GetResult();
             LocalContext.NetId = netService.NetId;
 
-            CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
-            CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
-            CardSelectCmd.UseSelector(_cardSelector);
+            // Subscribe once per process: with `reset` reusing the simulator these
+            // would otherwise accumulate one handler per run.
+            if (!_combatHooksInstalled)
+            {
+                CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
+                CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+                _combatHooksInstalled = true;
+            }
+            // Register once per process. The selector instance is the same for the
+            // life of the simulator, and the game rejects a second registration
+            // ("A card selector is already active."), which is what blocked reuse.
+            if (!_selectorInstalled)
+            {
+                CardSelectCmd.UseSelector(_cardSelector);
+                _selectorInstalled = true;
+            }
             LocPatches._bundleSimRef = this;
 
             var savedRoom = _runState.CurrentRoom;
@@ -881,6 +1205,16 @@ public class RunSimulator
                     return DoSelectCardReward(player, args);
                 case "skip_card_reward":
                     return DoSkipCardReward(player);
+                case "card_reward_alternative":
+                    return DoCardRewardAlternative(player,
+                        args != null && args.TryGetValue("option_id", out var altId) ? altId?.ToString() : null);
+                case "reroll_card_reward":
+                    if (_cardSelector.HasPendingReward) return DoCardRewardAlternative(player, "REROLL");
+                    if (_pendingCardReward == null) return Error("No pending card reward");
+                    if (!_pendingCardReward.CanReroll) return Error("This card reward cannot be rerolled");
+                    try { _pendingCardReward.Reroll(); _syncCtx.Pump(); }
+                    catch (Exception ex) { return Error($"Reroll failed: {ex.Message}"); }
+                    return DetectDecisionPoint();
                 case "buy_card":
                     return DoBuyCard(player, args);
                 case "buy_relic":
@@ -899,6 +1233,16 @@ public class RunSimulator
                     return DoUsePotion(player, args);
                 case "discard_potion":
                     return DoDiscardPotion(player, args);
+                case "take_potion_reward":
+                    return DoTakePotionReward(player, args);
+                case "skip_potion_reward":
+                    return DoSkipPotionReward(player);
+                case "sphere_click":
+                    return DoSphereClick(player, args);
+                case "take_relic_reward":
+                    return DoRelicReward(player, true);
+                case "skip_relic_reward":
+                    return DoRelicReward(player, false);
                 case "leave_room":
                     return DoLeaveRoom(player);
                 case "proceed":
@@ -915,6 +1259,46 @@ public class RunSimulator
 
     #region Actions
 
+    /// <summary>
+    /// What the state machine does after the queued move, read without rolling
+    /// anything: a fixed follow-up is named outright; a random or conditional
+    /// branch is reported as its candidate set, because resolving it here would
+    /// either consume the monster's RNG or evaluate a condition a turn early.
+    /// </summary>
+    private static Dictionary<string, object?>? DescribeFollowUp(
+        MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState? move)
+    {
+        if (move == null) return null;
+        try
+        {
+            var next = move.FollowUpState;
+            if (next == null) return null;
+            if (next is MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState m)
+                return new Dictionary<string, object?> { ["kind"] = "move", ["move"] = m.Id };
+            if (next is MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.RandomBranchState r)
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "random",
+                    ["options"] = r.States.Select(w => w.stateId).ToList(),
+                };
+            if (next is MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.ConditionalBranchState c)
+                return new Dictionary<string, object?>
+                {
+                    ["kind"] = "conditional",
+                    // the branch list is private in the game assembly
+                    ["options"] = (c.GetType().GetProperty("States",
+                            System.Reflection.BindingFlags.Instance
+                            | System.Reflection.BindingFlags.NonPublic
+                            | System.Reflection.BindingFlags.Public)?.GetValue(c)
+                        as System.Collections.IEnumerable)?.Cast<object>()
+                        .Select(b => b.GetType().GetField("id")?.GetValue(b) as string)
+                        .ToList(),
+                };
+            return new Dictionary<string, object?> { ["kind"] = "other", ["move"] = next.Id };
+        }
+        catch { return null; }
+    }
+
     private Dictionary<string, object?> DoMapSelect(Player player, Dictionary<string, object?>? args)
     {
         if (args == null || !args.ContainsKey("col") || !args.ContainsKey("row"))
@@ -923,6 +1307,13 @@ public class RunSimulator
         // Reset tracking for new room
         _rewardsProcessed = false;
         _pendingCardReward = null;
+        _pendingSpecialReward = null;
+        _pendingRelicRewards.Clear();
+        _deferredGold.Clear();
+        _treasureRelicPending = false;
+        _queuedSpecialRewards.Clear();
+        _queuedCardRewards.Clear();
+        _pendingPotionRewards.Clear();
         _eventOptionChosen = false;
         _lastEventOptionCount = 0;
         _pendingRewards = null;
@@ -998,6 +1389,20 @@ public class RunSimulator
         }
         // All other target types (None, All, etc.) → leave target as null
 
+        // A pending selection means a game task is parked waiting for an answer,
+        // and anything enqueued now sits behind it. If that task never resumes the
+        // queue is wedged for the rest of the combat: every later play comes back
+        // "still in hand after action" (0 of 100 ever recovered in a soak, even
+        // given 300ms of extra pumping). `end_turn` has refused in this situation
+        // for a while; `play_card` and `use_potion` did not, so a prompt that
+        // appeared a moment after the previous reply was built -- the select_cards
+        // race -- turned into a dead combat. Surface the prompt instead.
+        if (SelectionPending())
+        {
+            Log("play_card ignored: a card selection is pending");
+            return DetectDecisionPoint();
+        }
+
         // Check if card can be played
         if (!card.CanPlay(out var reason, out var _))
         {
@@ -1014,17 +1419,72 @@ public class RunSimulator
 
         // Check if card play had no effect (hand unchanged, same card still at same index)
         var handAfter = pcs.Hand.Cards;
-        if (handAfter.Count == handCountBefore && cardIndex < handAfter.Count && handAfter[cardIndex] == card)
+        bool Unplayed() =>
+            handAfter.Count == handCountBefore
+            && cardIndex < handAfter.Count && handAfter[cardIndex] == card;
+
+        // Waiting longer for a queued play was measured and never helps: in a
+        // four-minute soak, 0 of 100 dropped cards ever left the hand, even given
+        // 300ms of extra pumping. The queue is wedged, not slow, so report it
+        // immediately rather than paying the latency on every later card.
+        if (Unplayed())
         {
+            Log($"Card {card.GetType().Name} never left hand: queue wedged "
+                + $"(executor running={RunManager.Instance.ActionExecutor.IsRunning})");
             return Error($"Card could not be played (still in hand after action): {card.GetType().Name} [{card.Id}]");
         }
 
         return DetectDecisionPoint();
     }
 
+    // A card selection can be raised *during* the enemy turn: Knowledge Demon opens
+    // its fight with one. That is an unresolved prompt, not a deadlock, and the
+    // end-turn escalation ladder must not treat it as one -- cancelling destroys the
+    // action that raised the prompt, and the ladder then fabricates a game_over, so
+    // the fight was unwinnable at any HP behind any amount of block.
+    private bool SelectionPending() =>
+        _cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward || _pendingBundles != null;
+
+    // Finish an enemy turn that was interrupted by a prompt, once that prompt has been
+    // answered. Bounded, and a no-op when the play phase is already back.
+    private void PumpUntilPlayPhase(int iterations = 100, int sleepMs = 10)
+    {
+        if (CombatManager.Instance == null || !CombatManager.Instance.IsInProgress) return;
+        var player = (_runState != null && _runState.Players.Count > 0) ? _runState.Players[0] : null;
+        YieldPatches.SuppressYield = true;
+        try
+        {
+            for (int i = 0; i < iterations; i++)
+            {
+                _syncCtx.Pump();
+                if (IsPlayPhase() || _combatEnded.IsSet || SelectionPending()) break;
+                if (!CombatManager.Instance.IsInProgress) break;
+                if (player?.Creature?.IsDead == true) break;
+                Thread.Sleep(sleepMs);
+            }
+        }
+        finally { YieldPatches.SuppressYield = false; }
+    }
+
     // STS2 build 23372702 removed CombatManager.IsPlayPhase (global) in favor of a
     // per-player PlayerCombatState.Phase. Headless is single-player, so the local
     // player (Players[0]) being in the Play phase is the equivalent signal.
+    /// <summary>
+    /// Is anything alive to be hit? A play phase with nothing alive is the gap
+    /// in a multi-phase boss fight (the act 3 Test Subject dies and comes back)
+    /// or the tail of a finished fight -- in both cases every targeted play is
+    /// refused with "still in hand after action".
+    /// </summary>
+    private bool HasLiveEnemies()
+    {
+        try
+        {
+            var enemies = CombatManager.Instance?.DebugOnlyGetState()?.Enemies;
+            return enemies != null && enemies.Any(e => e != null && e.IsAlive);
+        }
+        catch { return true; }   // unknown: behave as before rather than skip a turn
+    }
+
     private bool IsPlayPhase()
     {
         var p = (_runState != null && _runState.Players.Count > 0) ? _runState.Players[0] : null;
@@ -1036,7 +1496,7 @@ public class RunSimulator
         // A pending card / card-reward / bundle selection is an unresolved prompt; ending
         // the turn here would silently mutate combat instead. Surface the prompt unchanged
         // and let the caller resolve it first (#61).
-        if (_cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
+        if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward || _pendingBundles != null)
         {
             Log("end_turn ignored: a card selection is pending");
             return DetectDecisionPoint();
@@ -1070,33 +1530,66 @@ public class RunSimulator
         // would otherwise be posted to ThreadPool and never complete.
         // Keep SuppressYield=true through the initial fallback wait loop — multi-hit
         // attacks (e.g., 10x2) have continuations between hits that also need suppression.
+        // PlayerCmd.EndTurn is a no-op when the player is already flagged ready:
+        //     if (!IsPlayerReadyToEndTurn(player)) { ... SetReadyToEndTurn(...) }
+        // So a request arriving while the previous one is still being processed
+        // changes nothing, returns the identical state, and cannot be rescued by
+        // the escalation ladder below -- that only runs once the play phase has
+        // gone. A client that keeps asking gets the same answer forever: one
+        // 15-minute training run logged 104,165 end_turns of which 18,367
+        // changed nothing observable. Wait for the turn to turn over instead.
+        bool alreadyReady = false;
+        try { alreadyReady = CombatManager.Instance.IsPlayerReadyToEndTurn(player); }
+        catch { }
+        int roundBefore = CombatManager.Instance.DebugOnlyGetState()?.RoundNumber ?? 0;
+        if (alreadyReady)
+            Log("end_turn: player was already ready; waiting for the turn to turn over");
+
         YieldPatches.SuppressYield = true;
         try
         {
-            PlayerCmd.EndTurn(player, canBackOut: false);
+            if (!alreadyReady)
+                PlayerCmd.EndTurn(player, canBackOut: false);
             _syncCtx.Pump();
 
-            // Fallback: if turn didn't complete synchronously, keep pumping with SuppressYield on
-            if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead)
+            // Give the turnover a short chance while we are still in the play
+            // phase. Short on purpose: measured over 1.29M end_turns, the
+            // already-ready state resolves on its own in under 3% of cases, and
+            // an undo-and-retry escalation fixed only 798 of 27,410 attempts
+            // while costing ~1.05s each. So detect it, spend a few milliseconds,
+            // and hand the state back -- the client retires the dead action and
+            // moves on, which is 50x cheaper than hoping.
+            for (int i = 0; i < 10; i++)
             {
-                for (int i = 0; i < 50; i++)
-                {
-                    _syncCtx.Pump();
-                    if (_turnStarted.IsSet || _combatEnded.IsSet) break;
-                    if (!CombatManager.Instance.IsInProgress || player.Creature.IsDead) break;
-                    if (IsPlayPhase()) break;
-                    Thread.Sleep(5);
-                }
+                if (_turnStarted.IsSet || _combatEnded.IsSet) break;
+                if (SelectionPending()) break;
+                if (!CombatManager.Instance.IsInProgress || player.Creature.IsDead) break;
+                if ((CombatManager.Instance.DebugOnlyGetState()?.RoundNumber ?? 0)
+                        != roundBefore) break;
+                if (!IsPlayPhase()) break;     // the ladder below owns that case
+                _syncCtx.Pump();
+                Thread.Sleep(2);
             }
+
         }
         finally
         {
             YieldPatches.SuppressYield = false;
         }
 
+        // The enemy turn raised a prompt (Knowledge Demon's opening debuff). Hand it to
+        // the caller; select_cards / skip_select resumes the turn from there.
+        if (SelectionPending())
+        {
+            Log("end_turn yielded: card selection raised during the enemy turn");
+            return DetectDecisionPoint();
+        }
+
         // Second fallback: if still stuck after SuppressYield window, cancel and retry.
         // The WaitUntilQueue TCS is likely deadlocked.
-        if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead)
+        if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead
+                && !_combatEnded.IsSet    // combat is over: there is no play phase to wait for
+                && !SelectionPending())   // a prompt is waiting on us, not the other way round
         {
             Log("EndTurn stuck, cancelling and retrying with SuppressYield...");
             try
@@ -1125,6 +1618,7 @@ public class RunSimulator
                 {
                     _syncCtx.Pump();
                     if (_turnStarted.IsSet || _combatEnded.IsSet) break;
+                    if (SelectionPending()) break;   // surface the prompt, do not escalate
                     if (!CombatManager.Instance.IsInProgress || player.Creature.IsDead) break;
                     if (IsPlayPhase()) break;
                     Thread.Sleep(10);
@@ -1134,7 +1628,9 @@ public class RunSimulator
 
             // NUCLEAR OPTION: If STILL stuck after 2 attempts, use ThreadPool to force
             // the enemy turn processing to complete with SuppressYield permanently on.
-            if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead)
+            if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead
+                && !_combatEnded.IsSet    // combat is over: there is no play phase to wait for
+                && !SelectionPending())   // a prompt is waiting on us, not the other way round
             {
                 var stuckState = CombatManager.Instance.DebugOnlyGetState();
                 var stuckEnemies = stuckState?.Enemies?.Where(e => e != null && e.IsAlive)
@@ -1166,6 +1662,7 @@ public class RunSimulator
                         _syncCtx.Pump();
                         if (endTurnTask.IsCompleted) break;
                         if (_turnStarted.IsSet || _combatEnded.IsSet) break;
+                        if (SelectionPending()) break;
                         if (!CombatManager.Instance.IsInProgress || player.Creature.IsDead) break;
                         if (IsPlayPhase()) break;
                         Thread.Sleep(10);
@@ -1173,12 +1670,15 @@ public class RunSimulator
                     YieldPatches.SuppressYield = false;
 
                     // If still not play phase, try just waiting a bit more
-                    if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead)
+                    if (CombatManager.Instance.IsInProgress && !IsPlayPhase() && !player.Creature.IsDead
+                && !_combatEnded.IsSet    // combat is over: there is no play phase to wait for
+                && !SelectionPending())   // a prompt is waiting on us, not the other way round
                     {
                         for (int i = 0; i < 200; i++)
                         {
                             _syncCtx.Pump();
                             Thread.Sleep(10);
+                            if (SelectionPending()) break;
                             if (IsPlayPhase() || !CombatManager.Instance.IsInProgress || player.Creature.IsDead)
                                 break;
                         }
@@ -1216,9 +1716,18 @@ public class RunSimulator
             Thread.Sleep(50);
             _syncCtx.Pump();
             WaitForActionExecutor();
+            JoinParkedTask();
             return DetectDecisionPoint();
         }
 
+        if (_pendingSpecialReward != null)
+        {
+            var special = _pendingSpecialReward;
+            _pendingSpecialReward = _queuedSpecialRewards.Count > 0 ? _queuedSpecialRewards.Dequeue() : null;
+            try { special.SelectUnsynchronized().GetAwaiter().GetResult(); _syncCtx.Pump(); }
+            catch (Exception ex) { Log($"Take special card reward: {ex.Message}"); }
+            return DetectDecisionPoint();
+        }
         if (_pendingCardReward == null)
             return Error("No pending card reward");
         if (args == null || !args.ContainsKey("card_index"))
@@ -1243,13 +1752,18 @@ public class RunSimulator
         }
         catch (Exception ex) { Log($"Add card to deck: {ex.Message}"); }
 
-        _pendingCardReward = null;
+        _pendingCardReward = _queuedCardRewards.Count > 0 ? _queuedCardRewards.Dequeue() : null;
         // Check if more rewards pending
         return DetectDecisionPoint();
     }
 
     private Dictionary<string, object?> DoSkipCardReward(Player player)
     {
+        if (_cardSelector.HasPendingReward && HasSacrifice(_cardSelector.PendingRewardAlternatives))
+            return DoCardRewardAlternative(player, "SACRIFICE");
+        if (!_cardSelector.HasPendingReward && _pendingSpecialReward == null
+            && HasSacrifice(RewardAlternatives(_pendingCardReward)))
+            return DoCardRewardAlternative(player, "SACRIFICE");
         if (_cardSelector.HasPendingReward)
         {
             Log("Skipping event card reward");
@@ -1257,27 +1771,35 @@ public class RunSimulator
             Thread.Sleep(50);
             _syncCtx.Pump();
             WaitForActionExecutor();
+            JoinParkedTask();
+            return DetectDecisionPoint();
+        }
+        if (_pendingSpecialReward != null)
+        {
+            var special = _pendingSpecialReward;
+            _pendingSpecialReward = _queuedSpecialRewards.Count > 0 ? _queuedSpecialRewards.Dequeue() : null;
+            try { special.OnSkipped(); } catch (Exception ex) { Log($"Skip special card reward: {ex.Message}"); }
             return DetectDecisionPoint();
         }
         if (_pendingCardReward != null)
         {
             Log("Skipping card reward");
             _pendingCardReward.OnSkipped();
-            _pendingCardReward = null;
+            _pendingCardReward = _queuedCardRewards.Count > 0 ? _queuedCardRewards.Dequeue() : null;
         }
         return DetectDecisionPoint();
     }
 
     private Dictionary<string, object?> DoBuyCard(Player player, Dictionary<string, object?>? args)
     {
-        if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
-            return Error("Not in a shop");
+        var shopInv = ActiveInventory();
+        if (shopInv == null) return Error("Not in a shop");
         if (args == null || !args.ContainsKey("card_index"))
             return Error("buy_card requires 'card_index'");
 
         var idx = Convert.ToInt32(args["card_index"]);
-        var allEntries = merchantRoom.GetLocalInventory().CharacterCardEntries
-            .Concat(merchantRoom.GetLocalInventory().ColorlessCardEntries).ToList();
+        var allEntries = shopInv.CharacterCardEntries
+            .Concat(shopInv.ColorlessCardEntries).ToList();
         if (idx < 0 || idx >= allEntries.Count)
             return Error($"Invalid card index {idx}");
 
@@ -1287,7 +1809,7 @@ public class RunSimulator
 
         try
         {
-            entry.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()).GetAwaiter().GetResult();
+            entry.OnTryPurchaseWrapper(shopInv).GetAwaiter().GetResult();
             _syncCtx.Pump();
             Log($"Bought card: {entry.CreationResult?.Card?.GetType().Name ?? "?"} for {entry.Cost}g");
         }
@@ -1298,13 +1820,13 @@ public class RunSimulator
 
     private Dictionary<string, object?> DoBuyRelic(Player player, Dictionary<string, object?>? args)
     {
-        if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
-            return Error("Not in a shop");
+        var shopInv = ActiveInventory();
+        if (shopInv == null) return Error("Not in a shop");
         if (args == null || !args.ContainsKey("relic_index"))
             return Error("buy_relic requires 'relic_index'");
 
         var idx = Convert.ToInt32(args["relic_index"]);
-        var entries = merchantRoom.GetLocalInventory().RelicEntries;
+        var entries = shopInv.RelicEntries;
         if (idx < 0 || idx >= entries.Count) return Error($"Invalid relic index {idx}");
 
         var entry = entries[idx];
@@ -1317,24 +1839,29 @@ public class RunSimulator
             // Adroit, #80). Run the purchase on a background task and yield as soon as a
             // pending selection appears so the caller can resolve it; the background task
             // continues once the selector's TCS is fed by select_cards.
-            var inv = merchantRoom.GetLocalInventory();
+            var inv = shopInv;
             var task = Task.Run(() => entry.OnTryPurchaseWrapper(inv));
+            _parkedTask = task;
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
-                if (_cardSelector.HasPending || _cardSelector.HasPendingReward) break;
+                if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward) break;
                 if (_pendingBundles != null) break;
                 if (task.IsCompleted) break;
                 Thread.Sleep(10);
             }
-            if (_cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
+            if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward || _pendingBundles != null)
             {
-                Log($"Buy relic {entry.Model.GetType().Name}: yielded for pending selection");
+                Log($"Buy relic {entry.Model?.GetType().Name ?? "relic"}: yielded for pending selection");
                 return DetectDecisionPoint();
             }
             if (!task.IsCompleted) task.Wait(2000);
             _syncCtx.Pump();
-            Log($"Bought relic: {entry.Model.GetType().Name} for {entry.Cost}g");
+            // entry.Model is null once the entry has been consumed, and dereferencing
+            // it here threw *after* the purchase had completed -- the catch below then
+            // reported a failure for a relic the player had already been given and paid
+            // for, leaving the client with a stale gold balance.
+            Log($"Bought relic: {entry.Model?.GetType().Name ?? "relic"} for {entry.Cost}g");
         }
         catch (Exception ex) { return Error($"Buy relic failed: {ex.Message}"); }
 
@@ -1343,22 +1870,33 @@ public class RunSimulator
 
     private Dictionary<string, object?> DoBuyPotion(Player player, Dictionary<string, object?>? args)
     {
-        if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
-            return Error("Not in a shop");
+        var shopInv = ActiveInventory();
+        if (shopInv == null) return Error("Not in a shop");
         if (args == null || !args.ContainsKey("potion_index"))
             return Error("buy_potion requires 'potion_index'");
 
         var idx = Convert.ToInt32(args["potion_index"]);
-        var entries = merchantRoom.GetLocalInventory().PotionEntries;
+        var entries = shopInv.PotionEntries;
         if (idx < 0 || idx >= entries.Count) return Error($"Invalid potion index {idx}");
 
         var entry = entries[idx];
         if (!entry.IsStocked) return Error("Potion already purchased");
         if (player.Gold < entry.Cost) return Error("Not enough gold");
+        // With every slot full the purchase silently does nothing: no gold spent,
+        // the entry stays stocked, and the command still reports success. A client
+        // that picks actions from the exported state then has a legal no-op it can
+        // repeat forever (an RL agent of mine burned 1,817 of them in one run).
+        var slots = PotionSlots(player);
+        if (slots != null && slots.Count > 0)
+        {
+            bool free = false;
+            for (int i = 0; i < slots.Count; i++) if (slots[i] == null) { free = true; break; }
+            if (!free) return Error("No empty potion slot");
+        }
 
         try
         {
-            entry.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()).GetAwaiter().GetResult();
+            entry.OnTryPurchaseWrapper(shopInv).GetAwaiter().GetResult();
             _syncCtx.Pump();
             Log($"Bought potion: {entry.Model.GetType().Name} for {entry.Cost}g");
         }
@@ -1373,17 +1911,18 @@ public class RunSimulator
 
     private Dictionary<string, object?> DoRemoveCard(Player player)
     {
-        if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
-            return Error("Not in a shop");
+        var shopInv = ActiveInventory();
+        if (shopInv == null) return Error("Not in a shop");
 
-        var removal = merchantRoom.GetLocalInventory().CardRemovalEntry;
+        var removal = shopInv.CardRemovalEntry;
         if (removal == null) return Error("No card removal available");
         if (player.Gold < removal.Cost) return Error("Not enough gold");
 
         try
         {
             // Run on background thread so card selection can pause (same pattern as event options)
-            var task = Task.Run(() => removal.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()));
+            var task = Task.Run(() => removal.OnTryPurchaseWrapper(shopInv));
+            _parkedTask = task;
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
@@ -1425,6 +1964,7 @@ public class RunSimulator
 
         _syncCtx.Pump();
         WaitForActionExecutor();
+        JoinParkedTask();
         return DetectDecisionPoint();
     }
 
@@ -1445,6 +1985,10 @@ public class RunSimulator
         _cardSelector.ResolvePendingByIndices(indices);
         _syncCtx.Pump();
         WaitForActionExecutor();
+        JoinParkedTask();
+        // The prompt may have interrupted an enemy turn; carry it through to the next
+        // play phase so the caller gets a playable state rather than a frozen one.
+        PumpUntilPlayPhase();
 
         // Extra wait for rest-site SMITH: the background ChooseLocalOption task
         // needs time to complete the upgrade after card selection resolves.
@@ -1479,8 +2023,61 @@ public class RunSimulator
             _cardSelector.CancelPending();
             _syncCtx.Pump();
             WaitForActionExecutor();
+            JoinParkedTask();
+            PumpUntilPlayPhase();
         }
         return DetectDecisionPoint();
+    }
+
+    /// <summary>
+    /// Can this potion be used in the current room, per the game's own rules?
+    /// `use_potion` used to enqueue the action regardless, see the potion still
+    /// sitting in the belt, and then discard it by hand -- so using a potion
+    /// outside its allowed context destroyed it and did nothing at all.
+    /// </summary>
+    private static bool CanUsePotion(MegaCrit.Sts2.Core.Models.PotionModel potion)
+    {
+        try
+        {
+            if (potion.Usage == MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.CombatOnly
+                && !(CombatManager.Instance?.IsInProgress ?? false))
+                return false;
+            return potion.PassesCustomUsabilityCheck;
+        }
+        catch { return true; }   // unknown: let the engine decide rather than mask it out
+    }
+
+    /// <summary>
+    /// The Fake Merchant's reaction to a thrown Foul Potion lives entirely behind
+    /// the view node: `FoulPotion.OnUse` only reaches it when
+    /// `EventRoom.LocalMutableEvent.Node is NFakeMerchant`, which headless never
+    /// has, so the potion was consumed and nothing happened. This calls the same
+    /// public model method the view would (`FakeMerchant.FoulPotionThrown`), which
+    /// sets StartedFight and enters FakeMerchantEventEncounter.
+    /// </summary>
+    private void ThrowFoulPotionAtFakeMerchant(MegaCrit.Sts2.Core.Models.PotionModel potion)
+    {
+        if (_runState?.CurrentRoom is not EventRoom eventRoom) return;
+        if (eventRoom.CanonicalEvent is not MegaCrit.Sts2.Core.Models.Events.FakeMerchant) return;
+        if (potion is not MegaCrit.Sts2.Core.Models.Potions.FoulPotion foul) return;
+        if (RunManager.Instance.EventSynchronizer?.GetLocalEvent()
+                is not MegaCrit.Sts2.Core.Models.Events.FakeMerchant local) return;
+        try
+        {
+            Log("Foul Potion thrown at the Fake Merchant: entering the fight");
+            var task = Task.Run(() => local.FoulPotionThrown(foul));
+            _parkedTask = task;
+            for (int i = 0; i < 200; i++)
+            {
+                _syncCtx.Pump();
+                if (task.IsCompleted) break;
+                if (CombatManager.Instance.IsInProgress && IsPlayPhase()) break;
+                Thread.Sleep(5);
+            }
+            _syncCtx.Pump();
+            WaitForActionExecutor();
+        }
+        catch (Exception ex) { Log($"Foul Potion at Fake Merchant failed: {ex.Message}"); }
     }
 
     private Dictionary<string, object?> DoUsePotion(Player player, Dictionary<string, object?>? args)
@@ -1500,9 +2097,19 @@ public class RunSimulator
 
         // Self-targeting potions (Flex, Fortifier, etc.) ALWAYS target the player
         // regardless of any target_index the caller provides
-        if (potionTargetType == TargetType.Self || potionTargetType == TargetType.TargetedNoCreature)
+        if (potionTargetType == TargetType.Self)
         {
             target = player.Creature;
+        }
+        // TargetedNoCreature means exactly that: the thing being targeted is not a
+        // creature (the Foul Potion is thrown at a merchant). Handing the player's
+        // own creature over sets UsePotionAction.TargetPlayerId, which routes
+        // ExecuteAction down a branch where the resolved creature then fails
+        // IsValidTarget -- so OnUse never ran, the effect was lost, and the potion
+        // was discarded anyway. Leave the target null and let the potion decide.
+        else if (potionTargetType == TargetType.TargetedNoCreature)
+        {
+            target = null;
         }
         else if (potionTargetType == TargetType.AnyEnemy)
         {
@@ -1532,6 +2139,16 @@ public class RunSimulator
         }
         // All other target types (None, All, etc.) → leave target as null
 
+        if (SelectionPending())
+        {
+            Log("use_potion ignored: a card selection is pending");
+            return DetectDecisionPoint();
+        }
+
+        if (!CanUsePotion(potion))
+            return Error($"Potion {potion.Id.Entry} cannot be used here "
+                         + $"(usage {potion.Usage})");
+
         Log($"Using potion: {potion.GetType().Name} at slot {idx} target={target?.GetType().Name ?? "none"}");
         try
         {
@@ -1541,8 +2158,10 @@ public class RunSimulator
             _syncCtx.Pump();
 
             // Effect may require card_select before the potion slot clears — do not discard as "stuck".
-            if (_cardSelector.HasPending || _cardSelector.HasPendingReward)
+            if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward)
                 return DetectDecisionPoint();
+
+            ThrowFoulPotionAtFakeMerchant(potion);
 
             // Verify potion was consumed
             var afterPotions = player.Potions?.ToList() ?? new();
@@ -1580,6 +2199,547 @@ public class RunSimulator
         return DetectDecisionPoint();
     }
 
+    /// <summary>
+    /// Claim the potion reward that is waiting. With `discard_index` the held
+    /// potion at that index is thrown away first, which is the swap the game's
+    /// reward screen offers when the belt is full.
+    /// </summary>
+    private Dictionary<string, object?> DoTakePotionReward(Player player, Dictionary<string, object?>? args)
+    {
+        if (_potionWait == null && _pendingPotionRewards.Count == 0)
+            return Error("No pending potion reward");
+        if (args != null && args.ContainsKey("discard_index"))
+        {
+            var idx = Convert.ToInt32(args["discard_index"]);
+            var held = player.Potions?.ToList() ?? new();
+            if (idx < 0 || idx >= held.Count || held[idx] == null)
+                return Error($"Invalid potion index {idx}");
+            MegaCrit.Sts2.Core.Commands.PotionCmd.Discard(held[idx]).GetAwaiter().GetResult();
+            _syncCtx.Pump();
+        }
+        if (!player.HasOpenPotionSlots) return Error("No empty potion slot");
+        if (_potionWait != null) return AnswerPotionWait(true);
+        var reward = _pendingPotionRewards[0];
+        _pendingPotionRewards.RemoveAt(0);
+        try { reward.SelectUnsynchronized().GetAwaiter().GetResult(); _syncCtx.Pump(); }
+        catch (Exception ex) { Log($"Take potion reward: {ex.Message}"); }
+        return DetectDecisionPoint();
+    }
+
+    /// <summary>
+    /// Called on the task that is offering a potion reward. Blocks until the
+    /// client answers when the belt is full; returns true to leave the potion.
+    /// </summary>
+    private bool AskAboutPotion(MegaCrit.Sts2.Core.Rewards.PotionReward reward)
+    {
+        var player = _runState?.Players[0];
+        if (_rewardWaitsAbandoned) return true;
+        if (!PotionRewardDecisions || player == null || player.HasOpenPotionSlots) return false;
+        // Nothing can answer if this is the thread that reads commands.
+        if (Environment.CurrentManagedThreadId == _mainThreadId) return false;
+        var wait = new ManualResetEventSlim(false);
+        _potionTake = false;
+        _offeredPotion = reward;
+        _potionWait = wait;
+        wait.Wait(TimeSpan.FromMinutes(10));
+        _potionWait = null;
+        _offeredPotion = null;
+        return !_potionTake;
+    }
+
+    /// <summary>Same as AskAboutPotion, for a relic: always asked when the switch is on.</summary>
+    private bool AskAboutRelic(MegaCrit.Sts2.Core.Rewards.RelicReward reward)
+    {
+        if (_rewardWaitsAbandoned) return true;
+        if (!PotionRewardDecisions || _runState == null || reward.Relic == null) return false;
+        if (Environment.CurrentManagedThreadId == _mainThreadId) return false;
+        var wait = new ManualResetEventSlim(false);
+        _potionTake = false;
+        _offeredRelic = reward;
+        _potionWait = wait;
+        wait.Wait(TimeSpan.FromMinutes(10));
+        _potionWait = null;
+        _offeredRelic = null;
+        return !_potionTake;
+    }
+
+    private static MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereCell[,]? SphereCells(
+        MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame game) =>
+        game.GetType().GetField("cells", NonPublic | System.Reflection.BindingFlags.Public)
+            ?.GetValue(game) as MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereCell[,];
+
+    /// <summary>
+    /// The sphere as the player sees it: which tiles are still covered, and for
+    /// each uncovered tile what it shows. An item is described (kind, where it
+    /// lies, how big it is) once any tile of it is uncovered -- the screen draws
+    /// that part of its picture -- and nothing is said about items still fully
+    /// covered.
+    /// </summary>
+    private Dictionary<string, object?> CrystalSphereState(Player player)
+    {
+        var game = _sphere!;
+        var cells = SphereCells(game);
+        var items = game.Items.ToList();
+        static string Kind(object item) => item.GetType().Name.Replace("CrystalSphere", "");
+        var grid = new List<Dictionary<string, object?>>();
+        var seen = new HashSet<int>();
+        if (cells != null)
+        {
+            for (int x = 0; x < cells.GetLength(0); x++)
+                for (int y = 0; y < cells.GetLength(1); y++)
+                {
+                    var cell = cells[x, y];
+                    var entry = new Dictionary<string, object?>
+                    {
+                        ["x"] = x, ["y"] = y, ["hidden"] = cell.IsHidden,
+                    };
+                    if (!cell.IsHidden && cell.Item != null)
+                    {
+                        var index = items.IndexOf(cell.Item);
+                        entry["item"] = Kind(cell.Item);
+                        entry["item_index"] = index;
+                        seen.Add(index);
+                    }
+                    grid.Add(entry);
+                }
+        }
+        var shown = seen.OrderBy(i => i).Where(i => i >= 0).Select(i => new Dictionary<string, object?>
+        {
+            ["index"] = i,
+            ["kind"] = Kind(items[i]),
+            ["x"] = items[i].Position.X, ["y"] = items[i].Position.Y,
+            ["w"] = items[i].Size.X, ["h"] = items[i].Size.Y,
+            ["good"] = items[i].IsGood,
+            // every tile of it uncovered: it will be handed over at the end
+            ["revealed"] = cells != null && Enumerable.Range(0, cells.GetLength(0)).All(cx =>
+                Enumerable.Range(0, cells.GetLength(1)).All(cy =>
+                    cells[cx, cy].Item != items[i] || !cells[cx, cy].IsHidden)),
+        }).ToList();
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "crystal_sphere",
+            ["context"] = RunContext(),
+            ["divinations"] = game.DivinationCount,
+            ["width"] = game.GridSize.X,
+            ["height"] = game.GridSize.Y,
+            ["cells"] = grid,
+            ["items"] = shown,
+            ["player"] = PlayerSummary(player),
+        };
+    }
+
+    /// <summary>One divination: `tool` "small" uncovers the tile, "big" the 3x3 block around it.</summary>
+    private Dictionary<string, object?> DoSphereClick(Player player, Dictionary<string, object?>? args)
+    {
+        var game = _sphere;
+        if (game == null || game.DivinationCount <= 0) return Error("No crystal sphere is open");
+        if (args == null || !args.ContainsKey("x") || !args.ContainsKey("y"))
+            return Error("sphere_click requires 'x' and 'y'");
+        var x = Convert.ToInt32(args["x"]);
+        var y = Convert.ToInt32(args["y"]);
+        var big = args.TryGetValue("tool", out var t) && (t?.ToString() ?? "").ToLowerInvariant() == "big";
+        var cells = SphereCells(game);
+        if (cells == null || x < 0 || y < 0 || x >= cells.GetLength(0) || y >= cells.GetLength(1))
+            return Error($"No such tile ({x}, {y})");
+        var cell = cells[x, y];
+        // the screen only lets a covered tile be clicked
+        if (!cell.IsHidden) return Error("That tile is already uncovered");
+        try
+        {
+            game.SetTool(big
+                ? MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame.CrystalSphereToolType.Big
+                : MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame.CrystalSphereToolType.Small);
+            // Off this thread: the last divination pays out the rewards, and a
+            // card or relic among them stops to ask.
+            var click = Task.Run(() => game.CellClicked(cell));
+            for (int i = 0; i < 300; i++)
+            {
+                _syncCtx.Pump();
+                if (_cardSelector.HasPending || _potionWait != null || _cardSelector.HasPendingReward
+                    || _pendingBundles != null) break;
+                if (click.IsCompleted && (SphereOpen || _parkedTask == null || _parkedTask.IsCompleted)) break;
+                Thread.Sleep(5);
+            }
+            _syncCtx.Pump();
+            if (!SphereOpen) _sphere = null;
+        }
+        catch (Exception ex) { return Error($"sphere_click failed: {ex.Message}"); }
+        WaitForActionExecutor();
+        JoinParkedTask();
+        return DetectDecisionPoint();
+    }
+
+    private static bool HasSacrifice(IReadOnlyList<CardRewardAlternative>? alts) =>
+        alts != null && alts.Any(a => a.OptionId == "SACRIFICE");
+
+    /// <summary>
+    /// A card reward's buttons. The game's own builder refuses more than two
+    /// (Skip + Reroll + Sacrifice throws, i.e. Driftwood with Pael's Wing), so on
+    /// failure the relic-added ones are collected from the hook directly; Skip
+    /// and Reroll are read from the reward's own flags elsewhere.
+    /// </summary>
+    private static IReadOnlyList<CardRewardAlternative>? RewardAlternatives(CardReward? reward)
+    {
+        if (reward == null) return null;
+        try { return CardRewardAlternative.Generate(reward); }
+        catch
+        {
+            try
+            {
+                var list = new List<CardRewardAlternative>();
+                MegaCrit.Sts2.Core.Hooks.Hook.ModifyCardRewardAlternatives(
+                    reward.Player.RunState, reward.Player, reward, list);
+                return list;
+            }
+            catch { return null; }
+        }
+    }
+
+    /// <summary>The extra buttons on a card reward, beyond Skip and Reroll (which have their own fields).</summary>
+    private static List<Dictionary<string, object?>>? AlternativeList(IReadOnlyList<CardRewardAlternative>? alts)
+    {
+        var rows = alts?.Where(a => a.OptionId != "Skip" && a.OptionId != "REROLL" && a.OptionId != "SACRIFICE")
+            .Select(a => new Dictionary<string, object?>
+            {
+                ["option_id"] = a.OptionId,
+                ["title"] = SafeCall(() => a.Title?.GetFormattedText()),
+            }).ToList();
+        return rows?.Count > 0 ? rows : null;
+    }
+
+    /// <summary>
+    /// Press one of a card reward's extra buttons (Reroll, Pael's Wing's
+    /// Sacrifice, ...) by its option id, wherever the reward came from.
+    /// </summary>
+    private Dictionary<string, object?> DoCardRewardAlternative(Player player, string? optionId)
+    {
+        if (string.IsNullOrEmpty(optionId)) return Error("card_reward_alternative requires 'option_id'");
+        if (_cardSelector.HasPendingReward)
+        {
+            // an event's reward: the game is waiting on the selector, answer it
+            if (!_cardSelector.ResolveRewardAlternative(optionId))
+                return Error($"This card reward has no alternative '{optionId}'");
+            Thread.Sleep(50);
+            _syncCtx.Pump();
+            WaitForActionExecutor();
+            JoinParkedTask();
+            return DetectDecisionPoint();
+        }
+        if (_pendingCardReward == null) return Error("No pending card reward");
+        var reward = _pendingCardReward;
+        var alt = RewardAlternatives(reward)?.FirstOrDefault(a =>
+            string.Equals(a.OptionId, optionId, StringComparison.OrdinalIgnoreCase));
+        if (alt == null) return Error($"This card reward has no alternative '{optionId}'");
+        try
+        {
+            // off this thread: an alternative can hand over a relic, which asks
+            var task = Task.Run(() => alt.OnSelect());
+            for (int i = 0; i < 300 && !task.IsCompleted; i++)
+            {
+                _syncCtx.Pump();
+                if (_cardSelector.HasPending || _potionWait != null || _cardSelector.HasPendingReward) break;
+                Thread.Sleep(5);
+            }
+            if (!task.IsCompleted) _parkedTask = task;
+            _syncCtx.Pump();
+        }
+        catch (Exception ex) { return Error($"Card reward alternative failed: {ex.Message}"); }
+        // Reroll leaves the (new) cards on offer; the others close the reward.
+        if (alt.AfterSelected == MegaCrit.Sts2.Core.Entities.Rewards.PostAlternateCardRewardAction.EndSelectionAndCompleteReward
+            || alt.AfterSelected == MegaCrit.Sts2.Core.Entities.Rewards.PostAlternateCardRewardAction.EndSelectionAndDoNotCompleteReward)
+            _pendingCardReward = _queuedCardRewards.Count > 0 ? _queuedCardRewards.Dequeue() : null;
+        return DetectDecisionPoint();
+    }
+
+    private void CollectDeferredGold()
+    {
+        if (_deferredGold.Count == 0) return;
+        foreach (var gold in _deferredGold)
+        {
+            try { gold.SelectUnsynchronized().GetAwaiter().GetResult(); _syncCtx.Pump(); }
+            catch (Exception ex) { Log($"Collect gold: {ex.Message}"); }
+        }
+        _deferredGold.Clear();
+    }
+
+    private Dictionary<string, object?> DoRelicReward(Player player, bool take)
+    {
+        if (_potionWait != null && _offeredRelic != null) return AnswerPotionWait(take);
+        if (_pendingRelicRewards.Count > 0)
+        {
+            var reward = _pendingRelicRewards[0];
+            _pendingRelicRewards.RemoveAt(0);
+            try
+            {
+                if (take) { reward.SelectUnsynchronized().GetAwaiter().GetResult(); _syncCtx.Pump(); }
+                else reward.OnSkipped();
+            }
+            catch (Exception ex) { Log($"Relic reward ({(take ? "take" : "skip")}): {ex.Message}"); }
+            return DetectDecisionPoint();
+        }
+        if (_treasureRelicPending && _runState?.CurrentRoom is TreasureRoom chest)
+            return FinishTreasure(chest, take);
+        return Error("No pending relic reward");
+    }
+
+    private Dictionary<string, object?> RelicRewardState(Player player, RelicModel? relic, int remaining)
+    {
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "relic_reward",
+            ["context"] = RunContext(),
+            ["relic"] = relic == null ? null : RelicInfo(relic),
+            ["remaining"] = remaining,
+            ["player"] = PlayerSummary(player),
+        };
+    }
+
+    private Dictionary<string, object?> RelicInfo(RelicModel r)
+    {
+        var vars = new Dictionary<string, object?>();
+        try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
+        // `vars` are the relic's canonical values; the live counter is a
+        // separate thing and was not exported at all. It is the whole
+        // state of several relics -- Girya's lifts remaining, Pumpkin
+        // Candle's combats before it goes out, Ink Bottle's progress --
+        // and the game shows it on the relic for exactly that reason.
+        int? counter = null;
+        try { if (r.ShowCounter) counter = r.DisplayAmount; } catch { }
+        return new Dictionary<string, object?>
+        {
+            ["id"] = r.Id.ToString(),
+            ["name"] = _loc.Relic(r.Id.Entry),
+            ["description"] = _loc.Bilingual("relics", r.Id.Entry + ".description"),
+            ["vars"] = vars.Count > 0 ? vars : null,
+            ["counter"] = counter,
+            // Disabled / used-up relics stay on the bar; without this
+            // a spent relic reads the same as a live one.
+            ["status"] = SafeCall(() => r.Status.ToString()),
+            ["used_up"] = SafeCall(() => (bool?)r.IsUsedUp),
+            ["rarity"] = SafeCall(() => r.Rarity.ToString()),
+            ["stack"] = SafeCall(() => (int?)r.StackCount),
+        };
+    }
+
+    private Dictionary<string, object?> AnswerPotionWait(bool take)
+    {
+        _potionTake = take;
+        var wait = _potionWait;
+        wait?.Set();
+        for (int i = 0; i < 500 && _potionWait == wait; i++) Thread.Sleep(1);
+        Thread.Sleep(50);
+        _syncCtx.Pump();
+        WaitForActionExecutor();
+        JoinParkedTask();
+        return DetectDecisionPoint();
+    }
+
+    private Dictionary<string, object?> DoSkipPotionReward(Player player)
+    {
+        if (_potionWait != null) return AnswerPotionWait(false);
+        if (_pendingPotionRewards.Count == 0) return Error("No pending potion reward");
+        var reward = _pendingPotionRewards[0];
+        _pendingPotionRewards.RemoveAt(0);
+        try { reward.OnSkipped(); } catch (Exception ex) { Log($"Skip potion reward: {ex.Message}"); }
+        return DetectDecisionPoint();
+    }
+
+    private Dictionary<string, object?> SpecialRewardState(Player player)
+    {
+        var c = _pendingSpecialReward!.GetType().GetField("_card", NonPublic)
+            ?.GetValue(_pendingSpecialReward) as CardModel;
+        var cards = new List<Dictionary<string, object?>>();
+        if (c != null)
+        {
+            var stats = new Dictionary<string, object?>();
+            try { foreach (var dv in c.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
+            var kws = c.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
+            cards.Add(new Dictionary<string, object?>
+            {
+                ["index"] = 0,
+                ["id"] = c.Id.ToString(),
+                ["name"] = _loc.Card(c.Id.Entry),
+                ["cost"] = c.EnergyCost?.GetResolved() ?? 0,
+                ["type"] = c.Type.ToString(),
+                ["rarity"] = c.Rarity.ToString(),
+                ["description"] = _loc.Bilingual("cards", c.Id.Entry + ".description"),
+                ["stats"] = stats.Count > 0 ? stats : null,
+                ["keywords"] = kws?.Count > 0 ? kws : null,
+                ["upgraded"] = c.IsUpgraded,
+                ["after_upgrade"] = GetUpgradedInfo(c),
+                ["x"] = CardExtras(c),
+            });
+        }
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "card_reward",
+            ["context"] = RunContext(),
+            ["cards"] = cards,
+            ["can_skip"] = true,
+            // one named card, take it or leave it -- not a choice of three
+            ["special"] = true,
+            ["can_reroll"] = false,
+            ["more_card_rewards"] = _queuedSpecialRewards.Count + _queuedCardRewards.Count
+                                    + (_pendingCardReward != null ? 1 : 0),
+            ["gold_earned"] = player.Gold - _goldBeforeCombat,
+            ["player"] = PlayerSummary(player),
+        };
+    }
+
+    private Dictionary<string, object?> PotionRewardState(Player player)
+    {
+        var potion = (_offeredPotion ?? _pendingPotionRewards[0]).Potion;
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "potion_reward",
+            ["context"] = RunContext(),
+            ["potion"] = potion == null ? null : PotionInfo(potion, -1),
+            ["remaining"] = _offeredPotion != null ? 1 : _pendingPotionRewards.Count,
+            ["gold_earned"] = player.Gold - _goldBeforeCombat,
+            ["player"] = PlayerSummary(player),
+        };
+    }
+
+    /// <summary>Card facts beyond its printed numbers; all of them are on screen.</summary>
+    private static Dictionary<string, object?> CardExtras(CardModel c)
+    {
+        var x = new Dictionary<string, object?>();
+        void Put(string key, Func<object?> f) { try { var v = f(); if (v != null) x[key] = v; } catch { } }
+        Put("base_cost", () => c.EnergyCost?.Canonical);
+        Put("cost_x", () => c.EnergyCost?.CostsX == true ? true : null);
+        Put("upgradable", () => c.IsUpgradable);
+        Put("upgrade_level", () => c.CurrentUpgradeLevel);
+        Put("max_upgrade_level", () => c.MaxUpgradeLevel);
+        Put("removable", () => c.IsRemovable);
+        Put("tags", () => { var t = c.Tags?.Select(k => k.ToString()).Where(k => k != "None").ToList(); return t?.Count > 0 ? t : null; });
+        Put("replay", () => c.BaseReplayCount != 0 ? c.BaseReplayCount : null);
+        Put("retain_this_turn", () => c.ShouldRetainThisTurn ? true : null);
+        Put("sly_this_turn", () => c.IsSlyThisTurn ? true : null);
+        Put("exhaust_on_next_play", () => c.ExhaustOnNextPlay ? true : null);
+        Put("turn_end_in_hand_effect", () => c.HasTurnEndInHandEffect ? true : null);
+        return x;
+    }
+
+    private Dictionary<string, object?> PowerInfo(PowerModel pw)
+    {
+        var vars = new Dictionary<string, object?>();
+        try { foreach (var dv in pw.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
+        return new Dictionary<string, object?>
+        {
+            ["id"] = pw.Id.Entry,
+            ["name"] = _loc.Power(pw.Id.Entry),
+            ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
+            ["amount"] = pw.Amount,
+            // buff or debuff as it currently stands (some flip with the sign)
+            ["type"] = SafeCall(() => pw.TypeForCurrentAmount.ToString()),
+            ["stack_type"] = SafeCall(() => pw.StackType.ToString()),
+            ["vars"] = vars.Count > 0 ? vars : null,
+        };
+    }
+
+    /// <summary>The move this enemy performed most recently, from the combat log.</summary>
+    private static string? LastMoveOf(Creature e)
+    {
+        try
+        {
+            return CombatManager.Instance.History.Entries
+                .OfType<MegaCrit.Sts2.Core.Combat.History.Entries.MonsterPerformedMoveEntry>()
+                .LastOrDefault(m => m.Monster == e.Monster)?.Move?.Id;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Turn structure and running counts for the fight. The counts come from the
+    /// game's own combat log, which is what its cards and powers read ("if you
+    /// played 3 attacks this turn", "for each card exhausted this combat").
+    /// </summary>
+    private Dictionary<string, object?> CombatInfo(Player player, ICombatState? cs, PlayerCombatState? pcs)
+    {
+        var info = new Dictionary<string, object?>();
+        try
+        {
+            info["turn"] = pcs?.TurnNumber ?? 0;
+            info["phase"] = pcs?.Phase.ToString();
+            info["play_pile_count"] = pcs?.PlayPile?.Cards?.Count ?? 0;
+            info["max_hand"] = CardPile.MaxCardsInHand;
+            info["encounter"] = (cs as CombatState)?.Encounter?.Id.Entry;
+            info["encounter_weak"] = (cs as CombatState)?.Encounter?.IsWeak;
+            info["escaped"] = (cs as CombatState)?.EscapedCreatures?.Count ?? 0;
+            var allies = (cs as CombatState)?.Allies?.Where(a => a != null && a != player.Creature && a.IsAlive)
+                .Select(a => new Dictionary<string, object?>
+                {
+                    ["name"] = a.Name, ["hp"] = a.CurrentHp, ["max_hp"] = a.MaxHp, ["block"] = a.Block,
+                }).ToList();
+            if (allies?.Count > 0) info["allies"] = allies;
+
+            var turn = new Dictionary<string, int>();
+            var fight = new Dictionary<string, int>();
+            void Add(string key, bool thisTurn, int n = 1)
+            {
+                fight[key] = fight.TryGetValue(key, out var a) ? a + n : n;
+                if (thisTurn) turn[key] = turn.TryGetValue(key, out var b) ? b + n : n;
+            }
+            foreach (var entry in CombatManager.Instance.History.Entries)
+            {
+                bool now = cs != null && entry.HappenedThisTurn(cs);
+                switch (entry)
+                {
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.CardPlayFinishedEntry cp:
+                        Add("cards_played", now);
+                        var kind = cp.CardPlay.Card.Type.ToString().ToLowerInvariant();
+                        Add((kind == "status" ? "statuses" : kind + "s") + "_played", now);
+                        break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.CardDrawnEntry: Add("cards_drawn", now); break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.CardDiscardedEntry: Add("cards_discarded", now); break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.CardExhaustedEntry: Add("cards_exhausted", now); break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.CardGeneratedEntry: Add("cards_generated", now); break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.EnergySpentEntry es: Add("energy_spent", now, es.Amount); break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.PotionUsedEntry: Add("potions_used", now); break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.BlockGainedEntry bg:
+                        if (bg.Receiver == player.Creature) Add("block_gained", now, bg.Amount);
+                        break;
+                    case MegaCrit.Sts2.Core.Combat.History.Entries.DamageReceivedEntry dr:
+                        if (dr.Receiver == player.Creature)
+                        {
+                            Add("damage_taken", now, dr.Result.UnblockedDamage);
+                            if (dr.Result.UnblockedDamage > 0) Add("times_damaged", now);
+                        }
+                        else Add("damage_dealt", now, dr.Result.UnblockedDamage);
+                        break;
+                }
+            }
+            info["this_turn"] = turn;
+            info["this_combat"] = fight;
+        }
+        catch (Exception ex) { info["error"] = ex.GetType().Name + ": " + ex.Message; }
+        return info;
+    }
+
+    private Dictionary<string, object?> PotionInfo(PotionModel p, int index)
+    {
+        var pvars = new Dictionary<string, object?>();
+        try { foreach (var dv in p.DynamicVars.Values) pvars[dv.Name] = (int)dv.BaseValue; } catch { }
+        return new Dictionary<string, object?>
+        {
+            ["index"] = index,
+            ["name"] = _loc.Potion(p.Id.Entry),
+            ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
+            ["vars"] = pvars.Count > 0 ? pvars : null,
+            ["target_type"] = p.TargetType.ToString(),
+            // Whether the game would let this be used here. Potions with
+            // PotionUsage.AnyTime work outside combat (Foul Potion is
+            // thrown at a merchant), and some carry their own check, so
+            // a client cannot infer this from the decision alone.
+            ["usage"] = p.Usage.ToString(),
+            ["can_use"] = index >= 0 && CanUsePotion(p),
+        };
+    }
+
     private Dictionary<string, object?> DoChooseOption(Player player, Dictionary<string, object?>? args)
     {
         if (args == null || !args.ContainsKey("option_index"))
@@ -1596,14 +2756,19 @@ public class RunSimulator
             {
                 // Run on background thread so Smith card selection can pause
                 var task = Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex));
+                _parkedTask = task;
                 for (int i = 0; i < 100; i++)
                 {
                     _syncCtx.Pump();
                     if (_cardSelector.HasPending) break;
+                    // a rest can hand over a potion or relic (Tiny Mailbox), and
+                    // with the reward questions on that parks the task too;
+                    // not watching for it cost 3.7 s of timeouts per such rest
+                    if (_potionWait != null) break;
                     if (task.IsCompleted) break;
                     Thread.Sleep(10);
                 }
-                if (_cardSelector.HasPending)
+                if (_cardSelector.HasPending || _potionWait != null)
                 {
                     WaitForActionExecutor();
                     return DetectDecisionPoint();
@@ -1616,19 +2781,22 @@ public class RunSimulator
                 Log($"Rest site ChooseLocalOption failed: {ex.Message}");
             }
 
-            // After non-Smith rest site options (HEAL, etc.), the options may not clear.
-            // Wait for the action to complete (heal/dig), then force transition to map.
+            // Let the room say whether the rest is over. Forcing to map here
+            // unconditionally threw away Miniature Tent, whose whole effect is
+            // "you may choose any number of options": the game models that with
+            // the ShouldDisableRemainingRestSiteOptions hook (the Tent returns
+            // false, everything else defaults to true), so after a choice the
+            // remaining options are either cleared or disabled, and RestSiteState
+            // already moves to the map in both cases.
             if (!_cardSelector.HasPending)
             {
-                Log("Rest site: option chosen (non-Smith), waiting for action then forcing to map");
-                // Give the action time to complete (heal HP, dig for relic, etc.)
+                Log("Rest site: option chosen, settling before re-reading the room");
                 WaitForActionExecutor();
                 _syncCtx.Pump();
                 Thread.Sleep(200);
                 _syncCtx.Pump();
                 WaitForActionExecutor();
-                ForceToMap();
-                return MapSelectState();
+                return DetectDecisionPoint();
             }
         }
         // For events — use EventSynchronizer
@@ -1649,15 +2817,16 @@ public class RunSimulator
                         _lastEventOptionCount = options.Count;
                         // Run on thread pool so GetSelectedCards/GetSelectedCardReward can block
                         var task = Task.Run(() => options[optionIndex].Chosen());
+                        _parkedTask = task;
                         for (int i = 0; i < 100; i++)
                         {
                             _syncCtx.Pump();
-                            if (_cardSelector.HasPending || _cardSelector.HasPendingReward) break;
+                            if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward) break;
                             if (_pendingBundles != null) break;
                             if (task.IsCompleted) break;
                             Thread.Sleep(10);
                         }
-                        if (_cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
+                        if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward || _pendingBundles != null)
                         {
                             WaitForActionExecutor();
                             return DetectDecisionPoint();
@@ -1778,6 +2947,15 @@ public class RunSimulator
             return GameOverState(false);
         }
 
+        // An event (or any offered reward set) is blocked on a potion that
+        // does not fit: that question comes before whatever the room shows.
+        if (_potionWait != null && _offeredPotion != null)
+            return PotionRewardState(player);
+        if (_potionWait != null && _offeredRelic != null)
+            return RelicRewardState(player, _offeredRelic.Relic, 1);
+        if (SphereOpen)
+            return CrystalSphereState(player);
+
         // Check if there's a pending bundle selection (Scroll Boxes: pick 1 of N packs)
         if (_pendingBundles != null && _pendingBundleTcs != null && !_pendingBundleTcs.Task.IsCompleted)
         {
@@ -1832,7 +3010,15 @@ public class RunSimulator
                     ["description"] = _loc.Bilingual("cards", cr.Card.Id.Entry + ".description"),
                     ["stats"] = stats.Count > 0 ? stats : null,
                     ["keywords"] = rrkws?.Count > 0 ? rrkws : null,
+                    // Reward cards can arrive already upgraded -- CardFactory
+                    // rolls for it at CurrentActIndex * 0.125 (A10) for every
+                    // non-rare -- and `stats` silently reflects that while the
+                    // flag was absent, so a client saw an upgraded card's
+                    // numbers labelled as a base card. The deck listing, the
+                    // hand and card_select options all carry this already.
+                    ["upgraded"] = cr.Card.IsUpgraded,
                     ["after_upgrade"] = GetUpgradedInfo(cr.Card),
+                    ["x"] = CardExtras(cr.Card),
                 };
             }).ToList();
 
@@ -1842,7 +3028,11 @@ public class RunSimulator
                 ["decision"] = "card_reward",
                 ["context"] = RunContext(),
                 ["cards"] = cards,
-                ["can_skip"] = true,
+                ["can_skip"] = _cardSelector.PendingRewardAlternatives == null
+                    || _cardSelector.PendingRewardAlternatives.Any(a => a.OptionId == "Skip" || a.OptionId == "SACRIFICE"),
+                ["can_reroll"] = _cardSelector.PendingRewardAlternatives?.Any(a => a.OptionId == "REROLL") ?? false,
+                ["alternatives"] = AlternativeList(_cardSelector.PendingRewardAlternatives),
+                ["skip_is_sacrifice"] = HasSacrifice(_cardSelector.PendingRewardAlternatives),
                 ["from_event"] = true,
                 ["player"] = PlayerSummary(_runState!.Players[0]),
             };
@@ -1870,6 +3060,7 @@ public class RunSimulator
                     ["description"] = _loc.Bilingual("cards", card.Id.Entry + ".description"),
                     ["keywords"] = selkws?.Count > 0 ? selkws : null,
                     ["after_upgrade"] = GetUpgradedInfo(card),
+                    ["x"] = CardExtras(card),
                 };
             }).ToList();
 
@@ -1884,6 +3075,19 @@ public class RunSimulator
                 ["player"] = PlayerSummary(player),
             };
         }
+
+        // A potion reward waiting on a full belt comes first: answering it
+        // (or discarding a potion, which lands back here) does not disturb
+        // the card reward behind it.
+        if (_pendingRelicRewards.Count > 0)
+            return RelicRewardState(player, _pendingRelicRewards[0].Relic, _pendingRelicRewards.Count);
+        CollectDeferredGold();
+
+        if (_pendingPotionRewards.Count > 0)
+            return PotionRewardState(player);
+
+        if (_pendingSpecialReward != null)
+            return SpecialRewardState(player);
 
         // Check if there's a pending card reward
         if (_pendingCardReward != null)
@@ -1921,6 +3125,25 @@ public class RunSimulator
 
             if (CombatManager.Instance.IsInProgress && IsPlayPhase())
             {
+                // Nothing alive, but the combat has not closed: either the fight
+                // is finishing, or a boss is between phases and about to come
+                // back. Handing that out as a play phase is a trap -- the client
+                // sees playable cards and every targeted play is rejected
+                // ("still in hand after action"): 2,914 of 2,988 such rejections
+                // in one 84k-episode run, 2,019 of them on the act 3 boss floor,
+                // each one costing the episode. Pump it out instead.
+                if (!HasLiveEnemies())
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        _syncCtx.Pump();
+                        Thread.Sleep(5);
+                        if (!CombatManager.Instance.IsInProgress)
+                            return DetectPostCombatState(player, combatRoom);
+                        if (HasLiveEnemies()) break;       // revived / next phase
+                        if (SelectionPending()) break;     // a prompt owns the turn
+                    }
+                }
                 return CombatPlayState(player);
             }
             if (!CombatManager.Instance.IsInProgress || (player.Creature != null && player.Creature.IsDead))
@@ -1941,6 +3164,13 @@ public class RunSimulator
         // Event room
         if (room is EventRoom eventRoom)
         {
+            // The Fake Merchant stocks its own inventory and is driven by a
+            // merchant screen, so it reports no options and would otherwise be
+            // skipped with its six relics unsold. Present it as a shop while
+            // anything is still stocked; `leave_room` ends it like a real shop.
+            var eventShop = ActiveInventory();
+            if (eventShop != null && eventShop.RelicEntries.Any(e => e.IsStocked))
+                return ShopState(eventShop, player);
             return EventChoiceState(eventRoom);
         }
 
@@ -1953,7 +3183,7 @@ public class RunSimulator
         // Merchant/Shop
         if (room is MerchantRoom merchantRoom)
         {
-            return ShopState(merchantRoom, player);
+            return ShopState(merchantRoom.GetLocalInventory(), player);
         }
 
         // Treasure room
@@ -2057,10 +3287,60 @@ public class RunSimulator
             }
         }
 
+        // The whole act graph, not just the next hop. Only `currentPoint.Children`
+        // was exported, so a client could see the 1-3 adjacent rooms and nothing
+        // beyond them -- route planning ("elite now for the relic, rest before
+        // the boss") is impossible without the graph, and the data was already
+        // sitting in _runState.Map. Nodes carry their children by coord, so the
+        // client can walk paths itself.
+        var mapNodes = new List<Dictionary<string, object?>>();
+        try
+        {
+            foreach (var p in map.GetAllMapPoints())
+            {
+                mapNodes.Add(new Dictionary<string, object?>
+                {
+                    ["col"] = (int)p.coord.col,
+                    ["row"] = (int)p.coord.row,
+                    ["type"] = p.PointType.ToString(),
+                    ["children"] = (p.Children ?? Enumerable.Empty<MapPoint>())
+                        .Select(ch => new List<int> { (int)ch.coord.col, (int)ch.coord.row })
+                        .ToList(),
+                });
+            }
+        }
+        catch (Exception ex) { Log($"map graph export failed: {ex.Message}"); }
+
+        Dictionary<string, object?>? BossNode(MapPoint? bp) => bp == null ? null
+            : new Dictionary<string, object?>
+            {
+                ["col"] = (int)bp.coord.col,
+                ["row"] = (int)bp.coord.row,
+                ["type"] = bp.PointType.ToString(),
+            };
+
+        var mapInfo = new Dictionary<string, object?>
+        {
+            ["rows"] = SafeCall(() => map.GetRowCount()),
+            ["cols"] = SafeCall(() => map.GetColumnCount()),
+            ["current"] = currentCoord.HasValue
+                ? new Dictionary<string, object?>
+                {
+                    ["col"] = (int)currentCoord.Value.col,
+                    ["row"] = (int)currentCoord.Value.row,
+                }
+                : null,
+            ["boss"] = SafeCall(() => BossNode(map.BossMapPoint)),
+            // Ascension 10's DoubleBoss adds a second boss to the final act only.
+            ["second_boss"] = SafeCall(() => BossNode(map.SecondBossMapPoint)),
+            ["nodes"] = mapNodes,
+        };
+
         return new Dictionary<string, object?>
         {
             ["type"] = "decision",
             ["decision"] = "map_select",
+            ["map"] = mapInfo,
             ["context"] = RunContext(),
             ["choices"] = choices,
             ["player"] = PlayerSummary(_runState!.Players[0]),
@@ -2191,6 +3471,11 @@ public class RunSimulator
             }
             var kws = c.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
             if (kws?.Count > 0) cardInfo["keywords"] = kws;
+            // The deck listing and every card_select option carry this; the hand
+            // did not, so a client reading cards in hand saw no upgrade flag at
+            // all (the upgraded *stats* came through, the flag was simply absent).
+            cardInfo["upgraded"] = c.IsUpgraded;
+            cardInfo["x"] = CardExtras(c);
             if (c.Enchantment != null)
             {
                 cardInfo["enchantment"] = _loc.Bilingual("enchantments", c.Enchantment.Id.Entry + ".title");
@@ -2255,12 +3540,7 @@ public class RunSimulator
                 catch { }
 
                 // Enemy powers
-                var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
-                {
-                    ["name"] = _loc.Power(pw.Id.Entry),
-                    ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
-                    ["amount"] = pw.Amount,
-                }).ToList();
+                var ePowers = e.Powers?.Select(pw => PowerInfo(pw)).ToList();
 
                 return new Dictionary<string, object?>
                 {
@@ -2268,20 +3548,42 @@ public class RunSimulator
                     ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
                     ["hp"] = e.CurrentHp,
                     ["max_hp"] = e.MaxHp,
+                    // Some states give a creature no meaningful HP number. The
+                    // Waterfall Giant's about-to-blow state sets HP *and* max HP
+                    // to 999,999,999 (the game hides the bar behind an infinity
+                    // symbol) and Hardened Shell flips the same flag once its
+                    // per-turn damage cap is spent. Both mean "hits on this
+                    // creature do nothing right now", which reading the numbers
+                    // alone reports as a brand-new full-health enemy.
+                    ["hp_infinite"] = e.HpDisplay.IsInfinite(),
+                    // ...and whether the HP numbers above still mean anything.
+                    // Hardened Shell caps damage per turn, so its HP is real and
+                    // only the cap is spent; the Waterfall Giant's 999,999,999
+                    // is a placeholder the game itself refuses to draw.
+                    ["hp_hidden"] = !e.HpDisplay.ShowsNumbers(),
                     ["block"] = e.Block,
                     ["intents"] = intents.Count > 0 ? intents : null,
                     ["intends_attack"] = e.Monster?.IntendsToAttack ?? false,
                     ["powers"] = ePowers?.Count > 0 ? ePowers : null,
+                    // Which move the intent icons stand for. Two moves can show
+                    // the same icons and differ in everything that matters (what
+                    // the buff is, what follows), and many monsters cycle moves
+                    // in a fixed order, so the id is what makes the pattern
+                    // readable. Ids are the monster's own state ids, e.g.
+                    // INCREASING_INTENSITY_MOVE; they are only unique per monster.
+                    ["monster_id"] = e.Monster?.Id.Entry,
+                    ["move"] = e.Monster?.NextMove?.Id,
+                    ["last_move"] = LastMoveOf(e),
+                    ["stunned"] = SafeCall(() => (bool?)e.IsStunned),
+                    ["hittable"] = SafeCall(() => (bool?)e.IsHittable),
+                    ["primary"] = SafeCall(() => (bool?)e.IsPrimaryEnemy),
+                    ["spawned_this_turn"] = SafeCall(() => (bool?)e.Monster?.SpawnedThisTurn),
+                    ["next"] = DescribeFollowUp(e.Monster?.NextMove),
                 };
             }).ToList() ?? new();
 
         // Player powers/buffs
-        var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
-        {
-            ["name"] = _loc.Power(pw.Id.Entry),
-            ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
-            ["amount"] = pw.Amount,
-        }).ToList();
+        var playerPowers = player.Creature?.Powers?.Select(PowerInfo).ToList();
 
         var result = new Dictionary<string, object?>
         {
@@ -2297,6 +3599,17 @@ public class RunSimulator
             ["player_powers"] = playerPowers?.Count > 0 ? playerPowers : null,
             ["draw_pile_count"] = pcs?.DrawPile?.Cards?.Count ?? 0,
             ["discard_pile_count"] = pcs?.DiscardPile?.Cards?.Count ?? 0,
+            // Counts alone cannot answer "is my Impervious still coming", which
+            // is most of what pile tracking is for. Sorted by id deliberately:
+            // the *contents* of a pile are public information, the draw *order*
+            // is not, and DrawPile.Cards is in true draw order -- exporting it
+            // raw would hand out information no player has.
+            ["draw_pile"] = PileContents(pcs?.DrawPile?.Cards),
+            ["discard_pile"] = PileContents(pcs?.DiscardPile?.Cards),
+            // Exhausted cards are public too (the game has a button for the pile)
+            // and are the difference between "not drawn yet" and "gone".
+            ["exhaust_pile"] = PileContents(pcs?.ExhaustPile?.Cards),
+            ["combat"] = CombatInfo(player, combatState, pcs),
         };
 
         // Character-specific mechanics
@@ -2371,6 +3684,28 @@ public class RunSimulator
                 var cardRewards = new List<CardReward>();
                 foreach (var reward in rewards)
                 {
+                    if (PotionRewardDecisions
+                        && reward is MegaCrit.Sts2.Core.Rewards.PotionReward held
+                        && !player.HasOpenPotionSlots)
+                    {
+                        _pendingPotionRewards.Add(held);
+                        continue;
+                    }
+                    if (PotionRewardDecisions && reward is MegaCrit.Sts2.Core.Rewards.RelicReward relicReward)
+                    {
+                        _pendingRelicRewards.Add(relicReward);
+                        continue;
+                    }
+                    if (PotionRewardDecisions && reward is GoldReward)
+                    {
+                        _deferredGold.Add(reward);
+                        continue;
+                    }
+                    if (reward is MegaCrit.Sts2.Core.Rewards.SpecialCardReward special)
+                    {
+                        _queuedSpecialRewards.Enqueue(special);
+                        continue;
+                    }
                     if (reward is GoldReward || reward is MegaCrit.Sts2.Core.Rewards.RelicReward
                         || reward is MegaCrit.Sts2.Core.Rewards.PotionReward)
                     {
@@ -2381,14 +3716,41 @@ public class RunSimulator
                     {
                         cardRewards.Add(cr);
                     }
+                    else
+                    {
+                        Log($"UNHANDLED reward type dropped: {reward.GetType().Name}");
+                        _droppedRewardTypes.Add(reward.GetType().Name);
+                    }
                 }
 
                 if (cardRewards.Count > 0)
                 {
                     _pendingCardReward = cardRewards[0];
+                    foreach (var extra in cardRewards.Skip(1)) _queuedCardRewards.Enqueue(extra);
                     _pendingRewards = rewards;
-                    return CardRewardState(player, combatRoom);
                 }
+                if (_queuedSpecialRewards.Count > 0)
+                {
+                    _pendingSpecialReward = _queuedSpecialRewards.Dequeue();
+                    _pendingRewards = rewards;
+                }
+                if (_pendingRelicRewards.Count > 0)
+                {
+                    _pendingRewards = rewards;
+                    return RelicRewardState(player, _pendingRelicRewards[0].Relic, _pendingRelicRewards.Count);
+                }
+                CollectDeferredGold();
+                if (_pendingPotionRewards.Count > 0)
+                {
+                    // non-null marks the rewards as generated, so coming back
+                    // here after the potion is answered does not roll them again
+                    _pendingRewards = rewards;
+                    return PotionRewardState(player);
+                }
+                if (_pendingSpecialReward != null)
+                    return SpecialRewardState(player);
+                if (cardRewards.Count > 0)
+                    return CardRewardState(player, combatRoom);
 
                 _pendingRewards = null;
             }
@@ -2449,7 +3811,9 @@ public class RunSimulator
                 ["description"] = _loc.Bilingual("cards", c.Id.Entry + ".description"),
                 ["stats"] = stats.Count > 0 ? stats : null,
                 ["keywords"] = crkws?.Count > 0 ? crkws : null,
+                ["upgraded"] = c.IsUpgraded,
                 ["after_upgrade"] = GetUpgradedInfo(c),
+                    ["x"] = CardExtras(c),
             };
         }).ToList();
 
@@ -2459,7 +3823,15 @@ public class RunSimulator
             ["decision"] = "card_reward",
             ["context"] = RunContext(),
             ["cards"] = cards,
-            ["can_skip"] = _pendingCardReward.CanSkip,
+            ["can_skip"] = _pendingCardReward.CanSkip || HasSacrifice(RewardAlternatives(_pendingCardReward)),
+            ["can_reroll"] = SafeCall(() => (bool?)_pendingCardReward.CanReroll) ?? false,
+            ["alternatives"] = AlternativeList(RewardAlternatives(_pendingCardReward)),
+            // With Pael's Wing, declining the cards IS the sacrifice: plain Skip
+            // is the same thing minus the relic progress, so skip_card_reward
+            // presses Sacrifice whenever the reward carries it.
+            ["skip_is_sacrifice"] = HasSacrifice(RewardAlternatives(_pendingCardReward)),
+            // how many more card rewards follow this one
+            ["more_card_rewards"] = _queuedCardRewards.Count,
             ["gold_earned"] = _runState!.Players[0].Gold - _goldBeforeCombat,
             ["player"] = PlayerSummary(_runState!.Players[0]),
         };
@@ -2626,6 +3998,12 @@ public class RunSimulator
                     ["description"] = optDesc,
                     ["text_key"] = opt.TextKey,
                     ["is_locked"] = opt.IsLocked,
+                    // An option already taken on this page reports WasChosen=true while
+                    // IsLocked stays false. Events such as Crystal Sphere keep offering
+                    // their spent options and never report finished, so without these a
+                    // programmatic client cannot tell a live option from an inert one.
+                    ["was_chosen"] = opt.WasChosen,
+                    ["is_proceed"] = opt.IsProceed,
                     ["vars"] = optVars?.Count > 0 ? optVars : null,
                 };
             }).ToList();
@@ -2651,6 +4029,7 @@ public class RunSimulator
             ["decision"] = "event_choice",
             ["context"] = RunContext(),
             ["event_name"] = eventName,
+            ["event_id"] = eventEntry,
             ["description"] = eventDesc,
             ["options"] = options,
             ["player"] = PlayerSummary(_runState!.Players[0]),
@@ -2666,6 +4045,15 @@ public class RunSimulator
         {
             // Options empty = choice already made (synchronizer cleared them), go to map
             Log("Rest site: options empty, proceeding to map");
+            ForceToMap();
+            return MapSelectState();
+        }
+        // Or kept but disabled, which is how the game ends a rest for a player
+        // without Miniature Tent. Without this the client would be handed a menu
+        // where nothing is selectable.
+        if (options.All(o => !o.IsEnabled))
+        {
+            Log("Rest site: no option still enabled, proceeding to map");
             ForceToMap();
             return MapSelectState();
         }
@@ -2688,9 +4076,29 @@ public class RunSimulator
         };
     }
 
-    private Dictionary<string, object?> ShopState(MerchantRoom merchantRoom, Player player)
+    /// <summary>
+    /// The shop decision, built from an inventory rather than a room: the Fake
+    /// Merchant event stocks a MerchantInventory of its own and is driven by a
+    /// merchant screen in the real game, so headless saw an event with no options
+    /// and skipped straight to the map -- six relics for sale, silently gone.
+    /// </summary>
+    /// <summary>
+    /// The inventory the player can currently buy from: a shop room's, or the
+    /// Fake Merchant event's own. Everything that spends gold goes through here
+    /// so the event's stock behaves exactly like a shop's.
+    /// </summary>
+    private MerchantInventory? ActiveInventory()
     {
-        var inv = merchantRoom.GetLocalInventory();
+        if (_runState?.CurrentRoom is MerchantRoom merchantRoom)
+            return merchantRoom.GetLocalInventory();
+        if (_runState?.CurrentRoom is EventRoom)
+            return (RunManager.Instance.EventSynchronizer?.GetLocalEvent()
+                    as MegaCrit.Sts2.Core.Models.Events.FakeMerchant)?.Inventory;
+        return null;
+    }
+
+    private Dictionary<string, object?> ShopState(MerchantInventory? inv, Player player)
+    {
         if (inv == null) { ForceToMap(); return MapSelectState(); }
 
         var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
@@ -2723,7 +4131,11 @@ public class RunSimulator
                 return new Dictionary<string, object?>
                 {
                     ["index"] = i,
+                    // The shop entry carried a localized name and no id, so a
+                    // client had to resolve the card through its display string.
+                    ["id"] = card?.Id.ToString(),
                     ["name"] = _loc.Card(entry),
+                    ["upgraded"] = card?.IsUpgraded ?? false,
                     ["type"] = card?.Type.ToString() ?? "?",
                     ["rarity"] = card?.Rarity.ToString() ?? "?",
                     ["card_cost"] = cardCost,
@@ -2731,6 +4143,7 @@ public class RunSimulator
                     ["stats"] = stats.Count > 0 ? stats : null,
                     ["keywords"] = shopkws?.Count > 0 ? shopkws : null,
                     ["after_upgrade"] = card != null ? GetUpgradedInfo(card) : null,
+                    ["x"] = card != null ? CardExtras(card) : null,
                     ["cost"] = e.Cost,
                     ["is_stocked"] = e.IsStocked,
                     ["on_sale"] = e.IsOnSale,
@@ -2755,7 +4168,7 @@ public class RunSimulator
             ["is_stocked"] = e.IsStocked,
         }).ToList();
 
-        var removal = merchantRoom.GetLocalInventory().CardRemovalEntry;
+        var removal = inv.CardRemovalEntry;
 
         return new Dictionary<string, object?>
         {
@@ -2784,6 +4197,21 @@ public class RunSimulator
         // one was already occurring!" (issue #56). Auto-pick the first offered relic: PickRelicLocally
         // enqueues a PickRelicAction whose execution awards the relic and ends the session
         // (OnPicked -> EndRelicVoting). An empty offer is closed with CompleteWithNoRelics.
+        if (PotionRewardDecisions)
+        {
+            var offer = SafeCall(() => RunManager.Instance.TreasureRoomRelicSynchronizer?.CurrentRelics);
+            if (offer != null && offer.Count > 0)
+            {
+                _treasureRelicPending = true;
+                return RelicRewardState(_runState!.Players[0], offer[0], 1);
+            }
+        }
+        return FinishTreasure(treasureRoom, true);
+    }
+
+    private Dictionary<string, object?> FinishTreasure(TreasureRoom treasureRoom, bool takeRelic)
+    {
+        _treasureRelicPending = false;
         try
         {
             var relicSync = RunManager.Instance.TreasureRoomRelicSynchronizer;
@@ -2798,9 +4226,14 @@ public class RunSimulator
                 relicSync.RelicsAwarded += capture;
                 try
                 {
-                    if (relicSync.CurrentRelics.Count > 0)
+                    if (relicSync.CurrentRelics.Count > 0 && !takeRelic)
                     {
-                        Log($"Auto-picking treasure relic 0 of {relicSync.CurrentRelics.Count}");
+                        Log("Leaving the treasure relic");
+                        relicSync.SkipRelicLocally();
+                    }
+                    else if (relicSync.CurrentRelics.Count > 0)
+                    {
+                        Log($"Picking treasure relic 0 of {relicSync.CurrentRelics.Count}");
                         relicSync.PickRelicLocally(0);
                     }
                     else
@@ -2891,7 +4324,7 @@ public class RunSimulator
 
             // Executor may stay "running" while the game awaits headless card selection / reward (e.g. Attack Potion).
             // Spinning here would time out and downstream code could mis-handle an in-flight potion use (BUG-026).
-            if (_cardSelector.HasPending || _cardSelector.HasPendingReward)
+            if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward)
                 return;
 
             var executor = RunManager.Instance.ActionExecutor;
@@ -2899,10 +4332,20 @@ public class RunSimulator
             {
                 // Pump while waiting for executor
                 int maxPumps = 1000;
+                // An action that never reports completion must not cost the whole
+                // timeout. CARD.HEADBUTT leaves CurrentlyRunningAction set forever
+                // while the game is already back in play phase: measured over 8 runs,
+                // every single timeout here was that same stuck PlayCardAction, and no
+                // wait was ever still useful after 20ms. So once the game says it is
+                // the player's turn and the in-flight action has not changed, stop
+                // waiting -- there is nothing left to wait for.
+                var stuckOn = executor.CurrentlyRunningAction;
                 for (int i = 0; i < maxPumps; i++)
                 {
                     _syncCtx.Pump();
                     if (!executor.IsRunning) break;
+                    if (i >= 50 && IsPlayPhase()
+                        && ReferenceEquals(stuckOn, executor.CurrentlyRunningAction)) break;
                     Thread.Sleep(1);
                 }
             }
@@ -2928,6 +4371,108 @@ public class RunSimulator
     }
 
     /// <summary>Compute what a card would look like after upgrading (stats + cost + description).</summary>
+    /// <summary>
+    /// A pile as sorted (id, upgraded) pairs -- contents without draw order.
+    /// </summary>
+    private static List<Dictionary<string, object?>>? PileContents(
+        System.Collections.Generic.IEnumerable<CardModel>? cards)
+    {
+        if (cards == null) return null;
+        try
+        {
+            return cards
+                .Select(c => new Dictionary<string, object?>
+                {
+                    ["id"] = c.Id.ToString(),
+                    ["upgraded"] = c.IsUpgraded,
+                    // what can differ from the deck's copy of the same card
+                    ["cost"] = c.EnergyCost?.GetResolved() ?? 0,
+                    ["type"] = c.Type.ToString(),
+                    ["enchantment"] = c.Enchantment != null
+                        ? _loc.Bilingual("enchantments", c.Enchantment.Id.Entry + ".title") : null,
+                    ["affliction"] = c.Affliction != null
+                        ? _loc.Bilingual("afflictions", c.Affliction.Id.Entry + ".title") : null,
+                })
+                .OrderBy(d => (string?)d["id"], StringComparer.Ordinal)
+                .ThenBy(d => (bool?)d["upgraded"])
+                .ToList();
+        }
+        catch { return null; }
+    }
+
+
+    /// <summary>
+    /// Relics whose AfterObtained parks forever under the headless harness.
+    /// Measured, not guessed: each was given 70 s with the pumping hook and
+    /// never returned (scripts/content_sweep.py --relics).
+    /// </summary>
+    private static readonly HashSet<string> PickupHazards = new()
+    {
+        "GLASS_EYE", "KALEIDOSCOPE", "LOST_COFFER", "NEOWS_BONES", "ORRERY",
+    };
+
+    /// <summary>
+    /// Test support: attach an enchantment or affliction to one deck card.
+    /// Card modifiers otherwise arrive only through specific events and relics,
+    /// so there was no way to exercise them (we export `enchantment_amount` and
+    /// had never seen it set by anything but Pael's Growth).
+    /// </summary>
+    public Dictionary<string, object?> ApplyModifier(Dictionary<string, System.Text.Json.JsonElement> args)
+    {
+        try
+        {
+            if (_runState == null) return Error("No run in progress");
+            var player = _runState.Players[0];
+            var cards = player.Deck.Cards.ToList();
+            int index = args.TryGetValue("card_index", out var iEl) ? iEl.GetInt32() : 0;
+            if (index < 0 || index >= cards.Count) return Error("card_index out of range");
+            // The deck holds live mutable models already; ToMutable() on one of
+            // those throws MutableModelException and would enchant a detached copy.
+            var card = cards[index];
+            decimal amount = args.TryGetValue("amount", out var aEl) ? aEl.GetInt32() : 1;
+
+            if (args.TryGetValue("enchantment", out var eEl))
+            {
+                var id = eEl.GetString() ?? "";
+                var model = ModelDb.GetById<EnchantmentModel>(new ModelId("ENCHANTMENT", id));
+                if (model == null) return Error($"Unknown enchantment {id}");
+                CardCmd.Enchant(model.ToMutable(), card, amount);
+            }
+            else if (args.TryGetValue("affliction", out var afEl))
+            {
+                var id = afEl.GetString() ?? "";
+                var model = ModelDb.GetById<AfflictionModel>(new ModelId("AFFLICTION", id));
+                if (model == null) return Error($"Unknown affliction {id}");
+                CardCmd.Afflict(model.ToMutable(), card, amount).GetAwaiter().GetResult();
+            }
+            else
+            {
+                return Error("pass `enchantment` or `affliction`");
+            }
+            _syncCtx.Pump();
+            return new Dictionary<string, object?>
+            {
+                ["type"] = "ok",
+                ["card"] = _loc.Card(card.Id.Entry),
+                ["enchantment"] = card.Enchantment?.Id.Entry,
+                ["enchantment_amount"] = SafeCall(() => (int?)card.Enchantment?.Amount),
+                ["affliction"] = card.Affliction?.Id.Entry,
+                ["affliction_amount"] = SafeCall(() => (int?)card.Affliction?.Amount),
+            };
+        }
+        catch (Exception ex) { return ErrorWithTrace("ApplyModifier failed", ex); }
+    }
+
+    /// <summary>
+    /// Read one value that may throw on a half-initialized model, as null.
+    /// Used by the map export: a map mid-generation can have a null boss point.
+    /// </summary>
+    private static T? SafeCall<T>(Func<T> f)
+    {
+        try { return f(); }
+        catch { return default; }
+    }
+
     private Dictionary<string, object?>? GetUpgradedInfo(CardModel card)
     {
         if (!card.IsUpgradable) return null;
@@ -2974,31 +4519,11 @@ public class RunSimulator
             ["max_hp"] = player.Creature?.MaxHp ?? 0,
             ["block"] = player.Creature?.Block ?? 0,
             ["gold"] = player.Gold,
-            ["relics"] = player.Relics?.Select(r =>
-            {
-                var vars = new Dictionary<string, object?>();
-                try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
-                return new Dictionary<string, object?>
-                {
-                    ["name"] = _loc.Relic(r.Id.Entry),
-                    ["description"] = _loc.Bilingual("relics", r.Id.Entry + ".description"),
-                    ["vars"] = vars.Count > 0 ? vars : null,
-                };
-            }).ToList(),
+            ["relics"] = player.Relics?.Select(RelicInfo).ToList(),
             ["potions"] = player.Potions?.Select((p, i) =>
-            {
-                if (p == null) return null;
-                var pvars = new Dictionary<string, object?>();
-                try { foreach (var dv in p.DynamicVars.Values) pvars[dv.Name] = (int)dv.BaseValue; } catch { }
-                return new Dictionary<string, object?>
-                {
-                    ["index"] = i,
-                    ["name"] = _loc.Potion(p.Id.Entry),
-                    ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
-                    ["vars"] = pvars.Count > 0 ? pvars : null,
-                    ["target_type"] = p.TargetType.ToString(),
-                };
-            }).Where(x => x != null).ToList(),
+                p == null ? null : PotionInfo(p, i))
+            .Where(x => x != null).Select(x => x!).ToList(),
+            ["potion_slots"] = PotionSlots(player)?.Count ?? (player.Potions?.Count() ?? 0),
             ["deck_size"] = player.Deck?.Cards?.Count(c => c != null) ?? 0,
             ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(c =>
             {
@@ -3016,6 +4541,7 @@ public class RunSimulator
                     ["stats"] = dstats.Count > 0 ? dstats : null,
                     ["keywords"] = dkws?.Count > 0 ? dkws : null,
                     ["after_upgrade"] = GetUpgradedInfo(c),
+                    ["x"] = CardExtras(c),
                 };
                 // Enchantment/affliction metadata, matching the combat hand export so clients
                 // can see e.g. Slither applied to a deck card after an event (#76).
@@ -3045,6 +4571,36 @@ public class RunSimulator
             ["floor"] = _runState.ActFloor,
             ["room_type"] = _runState.CurrentRoom?.RoomType.ToString(),
         };
+        try
+        {
+            ctx["act_id"] = _runState.Act?.Id.Entry;
+            ctx["total_floor"] = _runState.TotalFloor;
+            ctx["ascension"] = _runState.AscensionLevel;
+            // Events cannot repeat within a run, so what has been seen says
+            // what an unknown room can still be.
+            ctx["visited_events"] = _runState.VisitedEventIds.Select(id => id.Entry)
+                .OrderBy(x => x, StringComparer.Ordinal).ToList();
+            // What the run has been through so far, by room kind, plus the
+            // per-room record the game keeps for its run-history screen.
+            var rooms = new Dictionary<string, int>();
+            int turns = 0, dmg = 0;
+            foreach (var point in _runState.MapPointHistory.SelectMany(act => act))
+            {
+                foreach (var room in point.Rooms)
+                {
+                    var key = room.RoomType.ToString();
+                    rooms[key] = rooms.TryGetValue(key, out var n) ? n + 1 : 1;
+                    turns += room.TurnsTaken;
+                }
+                foreach (var ps in point.PlayerStats) dmg += ps.DamageTaken;
+            }
+            ctx["rooms_visited"] = rooms;
+            ctx["combat_turns_total"] = turns;
+            ctx["damage_taken_total"] = dmg;
+        }
+        catch (Exception ex) { ctx["context_error"] = ex.GetType().Name; }
+        // Reward kinds met this run that this host cannot present (cumulative).
+        if (_droppedRewardTypes.Count > 0) ctx["dropped_rewards"] = _droppedRewardTypes.ToList();
 
         // Boss encounter info — use BossEncounter?.Id?.Entry
         try
@@ -3119,6 +4675,15 @@ public class RunSimulator
         // moves (e.g. BygoneEffigy.WakeMove) NRE in headless and break the enemy turn.
         PatchTalkCmd();
 
+        // Stand in for the presentation singletons. A headless run has no scene
+        // tree, so NEventRoom/NAudioManager/NDebugAudioManager.Instance are null.
+        // Most call sites use ?. and skip harmlessly; a few do not, and when one
+        // of those sits *before* the gameplay in a method, the gameplay is lost:
+        // Trial.Accept never reached SetEventState and the event was dead in both
+        // options, and Jungle Maze's "Join Forces" threw on a debug sound effect
+        // before PlayerCmd.GainGold, so the option silently paid nothing.
+        PatchViewSingletons();
+
         // Initialize localization system (needed for events, cards, etc.)
         InitLocManager();
 
@@ -3150,8 +4715,17 @@ public class RunSimulator
         RewardsSet.testSelector = async set =>
         {
             var synchronizer = RunManager.Instance.RewardsSetSynchronizer;
-            foreach (var reward in set.Rewards)
+            // relics first, so gold in the same set is collected after them
+            foreach (var reward in set.Rewards.OrderBy(r => r is MegaCrit.Sts2.Core.Rewards.RelicReward ? 0 : 1).ToList())
+            {
+                if (reward is MegaCrit.Sts2.Core.Rewards.PotionReward pr
+                    && _current != null && _current.AskAboutPotion(pr))
+                    continue;                       // the client left it
+                if (reward is MegaCrit.Sts2.Core.Rewards.RelicReward rr
+                    && _current != null && _current.AskAboutRelic(rr))
+                    continue;
                 await synchronizer.SelectLocalReward(reward);
+            }
             if (!synchronizer.IsRewardsSetCompleted(set))
                 synchronizer.SkipLocalRewardsSet();
         };
@@ -3280,6 +4854,242 @@ public class RunSimulator
         }
     }
 
+    /// <summary>
+    /// Harmless stand-ins for the view-layer singletons, so a cosmetic call made
+    /// without `?.` cannot swallow the gameplay that follows it.
+    ///
+    /// Only types whose *entire* reachable surface is patched get a stand-in:
+    /// making `Instance` non-null un-skips every `?.` site, so a half-patched type
+    /// trades a known failure for an unknown one. That rules out NCombatRoom (24
+    /// distinct members over ~380 call sites, and its only observed failure is a
+    /// death animation) and NModalContainer (whose one gameplay path is Trial's
+    /// "abandon the run" confirm popup -- better left inert than made to work).
+    /// Forcing `LocalContext.IsMe` false would cover all of it in one line, but 38
+    /// of its 114 call sites are negated, so that flips behaviour meant for other
+    /// players.
+    /// </summary>
+    private static readonly Dictionary<Type, object> _viewStubs = new();
+
+    internal static object ViewStub(Type type)
+    {
+        lock (_viewStubs)
+        {
+            if (!_viewStubs.TryGetValue(type, out var stub))
+            {
+                // No constructor: the stand-in exists only to be non-null, and
+                // every method that could touch its (null) fields is patched out.
+                stub = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+                _viewStubs[type] = stub;
+            }
+            return stub;
+        }
+    }
+
+    private static void PatchViewSingletons()
+    {
+        try
+        {
+            var harmony = new Harmony("sts2headless.viewstubs");
+            var flags = System.Reflection.BindingFlags.Public
+                        | System.Reflection.BindingFlags.Instance
+                        | System.Reflection.BindingFlags.DeclaredOnly;
+            var skipVoid = typeof(YieldPatches).GetMethod(nameof(YieldPatches.SkipVoidPrefix));
+
+            // Every public void method on these types is presentation only.
+            // Fail closed: a type with even one unpatchable method does NOT get a
+            // stand-in. Handing out a non-null Instance un-skips every `?.` call
+            // site, so a half-patched type would run real view code on an object
+            // whose fields were never set -- trading a known failure for an
+            // unknown one. (Unpatchable here means Harmony cannot read the body,
+            // always because it references GodotSharp surface our stubs lack.)
+            var fullyPatched = new HashSet<Type>();
+            foreach (var type in new[] { typeof(MegaCrit.Sts2.Core.Nodes.Events.NEventLayout),
+                                         typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom),
+                                         typeof(MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager),
+                                         typeof(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager) })
+            {
+                int n = 0, failed = 0;
+                foreach (var method in type.GetMethods(flags))
+                {
+                    if (method.ReturnType != typeof(void) || method.IsAbstract) continue;
+                    if (method.GetBaseDefinition() != method) continue;   // overrides of Godot hooks
+                    try { harmony.Patch(method, new HarmonyMethod(skipVoid)); n++; }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        Console.Error.WriteLine($"[WARN] view stub {type.Name}.{method.Name}: {ex.Message}");
+                    }
+                }
+                if (failed == 0) fullyPatched.Add(type);
+                Console.Error.WriteLine($"[INFO] Patched {n} void method(s) on {type.Name}"
+                    + (failed > 0 ? $" ({failed} unpatchable -> no stand-in for this type)" : ""));
+            }
+
+            // ...and the accessors that hand those objects out.
+            void PatchGetter(Type type, string property, string prefixName)
+            {
+                if (property == "Instance" && !fullyPatched.Contains(type))
+                {
+                    Console.Error.WriteLine($"[INFO] {type.Name}.Instance left null: "
+                        + "its surface is not fully patched");
+                    return;
+                }
+                var getter = type.GetProperty(property,
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static
+                    | System.Reflection.BindingFlags.Instance)?.GetGetMethod();
+                var prefix = typeof(YieldPatches).GetMethod(prefixName);
+                if (getter == null || prefix == null)
+                {
+                    Console.Error.WriteLine($"[WARN] Could not patch {type.Name}.{property}");
+                    return;
+                }
+                harmony.Patch(getter, new HarmonyMethod(prefix));
+                Console.Error.WriteLine($"[INFO] Patched {type.Name}.{property} to a headless stand-in");
+            }
+
+            PatchGetter(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom), "Instance",
+                        nameof(YieldPatches.EventRoomInstancePrefix));
+            PatchGetter(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom), "Layout",
+                        nameof(YieldPatches.EventRoomLayoutPrefix));
+            PatchGetter(typeof(MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager), "Instance",
+                        nameof(YieldPatches.AudioManagerInstancePrefix));
+            PatchGetter(typeof(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager), "Instance",
+                        nameof(YieldPatches.DebugAudioInstancePrefix));
+
+            // Four event options call NGame.Instance.ScreenShakeTrauma()/ScreenRumble()
+            // with no null check, in the MIDDLE of their gameplay. NGame.Instance is
+            // null headless, so the option threw there and the rest never ran:
+            //   Punch Off "Nab"        -- the curse was added, the relic never offered,
+            //                             and the option stayed on screen to be retaken;
+            //   Dense Vegetation "Rest"-- healed, then never raised its fight (a free
+            //                             heal, with the gold option still available);
+            //   Amalgamator combine    -- (both options).
+            // NGame as a whole cannot be given a stand-in: it has ~200 call sites and a
+            // non-null Instance would un-skip every `?.` among them. So only these
+            // bodies are rewritten to fetch a stand-in, and only the two shake methods
+            // (pure presentation) are made no-ops on it.
+            try
+            {
+                var show = typeof(MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere.NCrystalSphereScreen)
+                    .GetMethod("ShowScreen", System.Reflection.BindingFlags.Public
+                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                harmony.Patch(show, new HarmonyMethod(typeof(YieldPatches).GetMethod(
+                    nameof(YieldPatches.CrystalSphereShowPrefix))));
+                Console.Error.WriteLine("[INFO] Crystal Sphere screen replaced by the sphere_click protocol");
+            }
+            catch (Exception ex) { Console.Error.WriteLine($"[WARN] Crystal Sphere: {ex.Message}"); }
+
+            try
+            {
+                var ngame = typeof(MegaCrit.Sts2.Core.Nodes.NGame);
+                foreach (var m in ngame.GetMethods(flags)
+                             .Where(m => m.Name is "ScreenShakeTrauma" or "ScreenRumble"))
+                    harmony.Patch(m, new HarmonyMethod(skipVoid));
+                var rewrite = new HarmonyMethod(typeof(YieldPatches).GetMethod(
+                    nameof(YieldPatches.NGameStandInTranspiler)));
+                var bodies = new (Type type, string method)[]
+                {
+                    (typeof(MegaCrit.Sts2.Core.Models.Events.PunchOff), "Nab"),
+                    (typeof(MegaCrit.Sts2.Core.Models.Events.DenseVegetation), "Rest"),
+                    (typeof(MegaCrit.Sts2.Core.Models.Events.Amalgamator), "CombineStrikes"),
+                    (typeof(MegaCrit.Sts2.Core.Models.Events.Amalgamator), "CombineDefends"),
+                };
+                foreach (var (type, method) in bodies)
+                {
+                    var machine = type.GetNestedTypes(System.Reflection.BindingFlags.NonPublic
+                            | System.Reflection.BindingFlags.Public)
+                        .FirstOrDefault(n => n.Name.StartsWith("<" + method + ">"));
+                    var moveNext = machine?.GetMethod("MoveNext",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic
+                        | System.Reflection.BindingFlags.Public);
+                    if (moveNext == null)
+                    {
+                        Console.Error.WriteLine($"[WARN] NGame stand-in: {type.Name}.{method} not found");
+                        continue;
+                    }
+                    harmony.Patch(moveNext, transpiler: rewrite);
+                    Console.Error.WriteLine($"[INFO] {type.Name}.{method}: NGame.Instance -> stand-in");
+                }
+            }
+            catch (Exception ex) { Console.Error.WriteLine($"[WARN] NGame stand-in: {ex.Message}"); }
+
+            // An uncached asset comes back as null (the "[WARN] Asset not cached"
+            // lines), and the game dereferences it immediately in places --
+            // Trial's portrait VFX does GetScene(path).Instantiate<Node2D>().
+            // Handing back an empty stub resource costs nothing in headless (our
+            // PackedScene.Instantiate already returns a bare node) and defuses
+            // 306 GetScene call sites, not just the ones we happened to hit.
+            var cacheType = typeof(MegaCrit.Sts2.Core.Assets.PreloadManager).GetProperty("Cache")
+                ?.PropertyType;
+            foreach (var (name, postfixName) in new[] {
+                ("GetScene", nameof(YieldPatches.GetScenePostfix)),
+                ("GetTexture2D", nameof(YieldPatches.GetTexture2DPostfix)),
+                ("GetMaterial", nameof(YieldPatches.GetMaterialPostfix)),
+                ("GetCompressedTexture2D", nameof(YieldPatches.GetCompressedTexturePostfix)) })
+            {
+                var method = cacheType?.GetMethod(name,
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                var postfix = typeof(YieldPatches).GetMethod(postfixName);
+                if (method == null || postfix == null)
+                {
+                    Console.Error.WriteLine($"[WARN] Could not patch AssetCache.{name}");
+                    continue;
+                }
+                try
+                {
+                    harmony.Patch(method, postfix: new HarmonyMethod(postfix));
+                    Console.Error.WriteLine($"[INFO] Patched AssetCache.{name} to stub a missing asset");
+                }
+                catch (Exception ex)
+                { Console.Error.WriteLine($"[WARN] AssetCache.{name}: {ex.Message}"); }
+            }
+
+            // FoulPotion.PassesCustomUsabilityCheck ends in
+            // GetFoulPotionMerchantTarget(room).Item1 != null, and that target is
+            // the merchant's on-screen button -- so the potion is permanently
+            // unusable headless even though its effect (gold at a shop, a fight at
+            // the Fake Merchant) is null-guarded and would run fine. Hand back a
+            // stand-in button when the room is one the potion accepts; the only
+            // consumers are that null test and a VFX call behind its own guard.
+            var foulType = typeof(CombatManager).Assembly
+                .GetType("MegaCrit.Sts2.Core.Models.Potions.FoulPotion");
+            var targetMethod = foulType?.GetMethod("GetFoulPotionMerchantTarget",
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            var targetPostfix = typeof(YieldPatches).GetMethod(
+                nameof(YieldPatches.FoulPotionTargetPostfix));
+            if (targetMethod != null && targetPostfix != null)
+            {
+                try
+                {
+                    harmony.Patch(targetMethod, postfix: new HarmonyMethod(targetPostfix));
+                    Console.Error.WriteLine("[INFO] Patched FoulPotion merchant target for headless");
+                }
+                catch (Exception ex)
+                { Console.Error.WriteLine($"[WARN] FoulPotion target: {ex.Message}"); }
+            }
+
+            // Play hands back an int handle, and the only things done with it are
+            // Stop/StopAll, which are void and patched above.
+            var play = typeof(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager)
+                .GetMethods(flags).FirstOrDefault(m => m.Name == "Play");
+            var playPrefix = typeof(YieldPatches).GetMethod(nameof(YieldPatches.DebugAudioPlayPrefix));
+            if (play != null && playPrefix != null)
+            {
+                try
+                {
+                    harmony.Patch(play, new HarmonyMethod(playPrefix));
+                    Console.Error.WriteLine("[INFO] Patched NDebugAudioManager.Play to return no handle");
+                }
+                catch (Exception ex)
+                { Console.Error.WriteLine($"[WARN] NDebugAudioManager.Play: {ex.Message}"); }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Failed to patch view singletons: {ex.Message}");
+        }
+    }
+
     private static void PatchTaskYield()
     {
         try
@@ -3329,12 +5139,16 @@ public class RunSimulator
         public int PendingMaxSelect { get; private set; }
         public string PendingPrompt { get; private set; } = "";
         private TaskCompletionSource<IEnumerable<CardModel>>? _pendingTcs;
+        private volatile bool _abandoned;   // true while a discarded run is unwinding
 
         public bool HasPending => _pendingTcs != null && !_pendingTcs.Task.IsCompleted;
 
         public Task<IEnumerable<CardModel>> GetSelectedCards(
             IEnumerable<CardModel> options, int minSelect, int maxSelect)
         {
+            if (_abandoned)
+                return Task.FromCanceled<IEnumerable<CardModel>>(new CancellationToken(true));
+
             var optList = options.ToList();
             if (optList.Count == 0)
                 return Task.FromResult<IEnumerable<CardModel>>(Array.Empty<CardModel>());
@@ -3357,9 +5171,16 @@ public class RunSimulator
 
         public void ResolvePending(IEnumerable<CardModel> selected)
         {
-            _pendingTcs?.TrySetResult(selected);
+            // Clear before completing. TrySetResult runs the game's continuation
+            // inline, and that continuation can open the next prompt straight away
+            // (a doubled Skill: Burst + Brand, Echo Form + Headbutt; Knowledge Demon's
+            // chained debuffs). Clearing afterwards wiped that new prompt, leaving
+            // the card's action awaiting a selection nobody could see: the queue
+            // wedged and end_turn waited on the action forever.
+            var tcs = _pendingTcs;
             PendingOptions = null;
             _pendingTcs = null;
+            tcs?.TrySetResult(selected);
         }
 
         public void ResolvePendingByIndices(int[] indices)
@@ -3374,15 +5195,22 @@ public class RunSimulator
 
         public void CancelPending()
         {
-            _pendingTcs?.TrySetResult(Array.Empty<CardModel>());
+            // Same ordering as ResolvePending: a skipped prompt can chain the next one.
+            var tcs = _pendingTcs;
             PendingOptions = null;
             _pendingTcs = null;
+            tcs?.TrySetResult(Array.Empty<CardModel>());
         }
 
         // Pending card reward from events (GetSelectedCardReward blocks until resolved)
         public List<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult>? PendingRewardCards { get; private set; }
         private ManualResetEventSlim? _rewardWait;
         private int _rewardChoice = -1;
+        // What the reward screen offers besides the cards: Skip, Reroll
+        // (Driftwood), Sacrifice (Pael's Wing)... Only Skip used to be reachable.
+        public IReadOnlyList<CardRewardAlternative>? PendingRewardAlternatives { get; private set; }
+        private CardRewardAlternative? _rewardAlternative;
+        private bool _justRerolled;
 
         // NOTE: STS2 build 23372702 changed ICardSelector.GetSelectedCardReward to return
         // a CardRewardSelection struct { CardModel card; CardRewardAlternative alternative }.
@@ -3393,9 +5221,17 @@ public class RunSimulator
             IReadOnlyList<CardRewardAlternative> alternatives)
         {
             if (options.Count == 0) return default;  // Skip
+            if (_abandoned) throw new OperationCanceledException("run abandoned");
 
             // Store pending and block until main loop resolves
             PendingRewardCards = options.ToList();
+            // The game hands the same alternatives back after a reroll and
+            // leaves it to the screen to grey the button out; without that a
+            // reward could be rerolled for ever.
+            PendingRewardAlternatives = _justRerolled
+                ? alternatives.Where(a => a.OptionId != "REROLL").ToList()
+                : alternatives;
+            _rewardAlternative = null;
             _rewardChoice = -1;
             _rewardWait = new ManualResetEventSlim(false);
 
@@ -3403,13 +5239,52 @@ public class RunSimulator
             _rewardWait.Wait(TimeSpan.FromSeconds(300)); // Wait up to 5 min
 
             var choice = _rewardChoice;
+            var alternative = _rewardAlternative;
             PendingRewardCards = null;
+            PendingRewardAlternatives = null;
+            _rewardAlternative = null;
             _rewardWait = null;
+            // Released by Reset(), not by a real choice: unwind rather than
+            // returning a skip, which would carry on in the discarded run.
+            if (_abandoned) throw new OperationCanceledException("run abandoned");
 
+            _justRerolled = alternative != null && alternative.OptionId == "REROLL";
+            if (alternative != null)
+                return new MegaCrit.Sts2.Core.TestSupport.CardRewardSelection { alternative = alternative };
             if (choice >= 0 && choice < options.Count)
                 return new MegaCrit.Sts2.Core.TestSupport.CardRewardSelection { card = options[choice].Card };
             return default;  // Skip (card=null, alternative=null)
         }
+
+        /// <summary>
+        /// Abandon any pending prompt so this selector can serve a fresh run.
+        /// A leftover TCS would make the next run look like it opened a card
+        /// selection the moment it started.
+        /// </summary>
+        public void Reset()
+        {
+            // Abandon, don't resolve. Completing the TCS with an empty selection
+            // *resumes* the discarded run's task, which then runs the old run's
+            // logic against the new one; cancelling makes the await throw so the
+            // task unwinds instead. Stays abandoned until ClearAbandoned(), so a
+            // prompt opened while unwinding is cancelled rather than parked.
+            _abandoned = true;
+            var tcs = _pendingTcs;
+            _pendingTcs = null;
+            PendingOptions = null;
+            PendingMinSelect = 0;
+            PendingMaxSelect = 0;
+            PendingPrompt = "";
+            tcs?.TrySetCanceled();
+            var wait = _rewardWait;
+            _rewardWait = null;
+            _rewardChoice = -1;
+            PendingRewardCards = null;
+            if (wait != null) { try { wait.Set(); } catch { } }
+        }
+
+        /// <summary>Re-arm the selector once teardown is done and a fresh run is starting.</summary>
+        public void ClearAbandoned() => _abandoned = false;
 
         public bool HasPendingReward => PendingRewardCards != null && _rewardWait != null;
 
@@ -3417,6 +5292,16 @@ public class RunSimulator
         {
             _rewardChoice = index;
             _rewardWait?.Set();
+        }
+
+        public bool ResolveRewardAlternative(string optionId)
+        {
+            var alt = PendingRewardAlternatives?.FirstOrDefault(a =>
+                string.Equals(a.OptionId, optionId, StringComparison.OrdinalIgnoreCase));
+            if (alt == null) return false;
+            _rewardAlternative = alt;
+            _rewardWait?.Set();
+            return true;
         }
 
         public void SkipReward()
@@ -3460,6 +5345,108 @@ public class RunSimulator
             __result = null;
             return false; // Skip original method
         }
+
+        /// <summary>Harmony prefix: skip a presentation-only void method.</summary>
+        public static bool SkipVoidPrefix() => false;
+
+        public static bool EventRoomInstancePrefix(
+            ref MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom? __result)
+        {
+            __result = (MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom)
+                RunSimulator.ViewStub(typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom));
+            return false;
+        }
+
+        /// <summary>
+        /// The real getter is `_eventContainer.CurrentScene as NEventLayout`, which
+        /// NREs on a stand-in whose fields were never set, so it needs its own
+        /// stand-in rather than inheriting one.
+        /// </summary>
+        public static bool EventRoomLayoutPrefix(
+            ref MegaCrit.Sts2.Core.Nodes.Events.NEventLayout? __result)
+        {
+            __result = (MegaCrit.Sts2.Core.Nodes.Events.NEventLayout)
+                RunSimulator.ViewStub(typeof(MegaCrit.Sts2.Core.Nodes.Events.NEventLayout));
+            return false;
+        }
+
+        public static bool AudioManagerInstancePrefix(
+            ref MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager? __result)
+        {
+            __result = (MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager)
+                RunSimulator.ViewStub(typeof(MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager));
+            return false;
+        }
+
+        /// <summary>No screen to show: keep the minigame so the client can play it.</summary>
+        public static bool CrystalSphereShowPrefix(
+            MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame grid,
+            ref MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere.NCrystalSphereScreen? __result)
+        {
+            RunSimulator.SphereOpened(grid);
+            __result = null;
+            return false;
+        }
+
+        public static MegaCrit.Sts2.Core.Nodes.NGame NGameStandIn() =>
+            (MegaCrit.Sts2.Core.Nodes.NGame)RunSimulator.ViewStub(typeof(MegaCrit.Sts2.Core.Nodes.NGame));
+
+        /// <summary>Swap `NGame.Instance` for a non-null stand-in inside one method body.</summary>
+        public static IEnumerable<CodeInstruction> NGameStandInTranspiler(
+            IEnumerable<CodeInstruction> instructions)
+        {
+            var getter = typeof(MegaCrit.Sts2.Core.Nodes.NGame).GetProperty("Instance")!.GetGetMethod()!;
+            var standIn = typeof(YieldPatches).GetMethod(nameof(NGameStandIn))!;
+            foreach (var ins in instructions)
+            {
+                if (ins.Calls(getter)) ins.operand = standIn;
+                yield return ins;
+            }
+        }
+
+        public static bool DebugAudioInstancePrefix(
+            ref MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager? __result)
+        {
+            __result = (MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager)
+                RunSimulator.ViewStub(typeof(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager));
+            return false;
+        }
+
+        public static bool DebugAudioPlayPrefix(ref int __result)
+        {
+            __result = 0;
+            return false;
+        }
+
+        // Postfixes, not prefixes: the cache may genuinely hold the asset, and
+        // only a null result needs standing in for.
+        public static void FoulPotionTargetPostfix(
+            MegaCrit.Sts2.Core.Rooms.AbstractRoom room,
+            ref ValueTuple<MegaCrit.Sts2.Core.Nodes.Rooms.NMerchantButton?,
+                           Godot.Control?> __result)
+        {
+            if (__result.Item1 != null) return;          // a real target exists
+            bool shoppable = room is MegaCrit.Sts2.Core.Rooms.MerchantRoom
+                || (room is MegaCrit.Sts2.Core.Rooms.EventRoom ev
+                    && ev.CanonicalEvent is MegaCrit.Sts2.Core.Models.Events.FakeMerchant);
+            if (!shoppable) return;
+            __result = new ValueTuple<MegaCrit.Sts2.Core.Nodes.Rooms.NMerchantButton?,
+                                      Godot.Control?>(
+                (MegaCrit.Sts2.Core.Nodes.Rooms.NMerchantButton)RunSimulator.ViewStub(
+                    typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NMerchantButton)), null);
+        }
+
+        public static void GetScenePostfix(ref Godot.PackedScene? __result) =>
+            __result ??= new Godot.PackedScene();
+
+        public static void GetTexture2DPostfix(ref Godot.Texture2D? __result) =>
+            __result ??= new Godot.Texture2D();
+
+        public static void GetMaterialPostfix(ref Godot.Material? __result) =>
+            __result ??= new Godot.Material();
+
+        public static void GetCompressedTexturePostfix(ref Godot.CompressedTexture2D? __result) =>
+            __result ??= new Godot.CompressedTexture2D();
     }
 
     private static void InitLocManager()

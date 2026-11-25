@@ -7,6 +7,21 @@ public class GodotObject
     public class SignalName { }
 
     public static bool IsInstanceValid(GodotObject? obj) => obj != null;
+
+    // Godot's dynamic dispatch by name. Nothing to dispatch to in headless, but
+    // the member has to exist: audio code calls it, and a body that references a
+    // missing method cannot be JIT'd or Harmony-patched.
+    public Variant Call(StringName method, params Variant[] args) => default;
+    public Variant CallDeferred(StringName method, params Variant[] args) => default;
+    public bool HasMethod(StringName method) => false;
+
+    // Signal wiring. Nothing emits in headless, so connecting is a no-op that
+    // reports success -- but the members must exist for the bodies that call
+    // them to be readable (NDebugAudioManager.Play connects to Finished).
+    public Error Connect(StringName signal, Callable callable, uint flags = 0u) => Error.Ok;
+    public void Disconnect(StringName signal, Callable callable) { }
+    public bool IsConnected(StringName signal, Callable callable) => false;
+    public void EmitSignal(StringName signal, params Variant[] args) { }
     public virtual bool IsQueuedForDeletion() => false;
 
     // ToSignal - must be on GodotObject (not Node) to match real Godot
@@ -56,6 +71,14 @@ public class Node : GodotObject
         return new Godot.Collections.Array<Node>(_children);
     }
 
+    // Godot generates GetIndex alongside the child list, and game code calls it:
+    // ReattachPower.DoFadeOutOnAllSegments() does, and without it the
+    // MissingMethodException aborts the power's death handling silently.
+    public int GetIndex(bool includeInternal = false)
+    {
+        return _parent?._children.IndexOf(this) ?? 0;
+    }
+
     public T? GetNodeOrNull<T>(string path) where T : class => null;
     public T? GetNodeOrNull<T>(NodePath path) where T : class => null;
     public T GetNode<T>(string path) where T : class => default!;
@@ -89,6 +112,12 @@ public class Node : GodotObject
     public bool IsAncestorOf(Node node) => false;
     public bool IsInsideTree() => false;
     public int GetChildCount(bool includeInternal = false) => _children.Count;
+
+    // Generic child accessor, used by layout code (NEventLayout.AddOptions)
+    public T? GetChild<T>(int idx, bool includeInternal = false) where T : class =>
+        idx >= 0 && idx < _children.Count ? _children[idx] as T : null;
+
+    public NodePath GetPath() => new(Name ?? "");
 
     public void CallDeferred(StringName method, params Variant[] args) { }
 
