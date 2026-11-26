@@ -1936,12 +1936,25 @@ public class RunSimulator
 
         var removal = shopInv.CardRemovalEntry;
         if (removal == null) return Error("No card removal available");
+        // One removal per shop visit. OnTryPurchase does not refuse a used entry by
+        // itself (the game's merchant UI greys the button out), so without this a
+        // caller could buy it again and again: one seed removed 9 cards in one shop.
+        if (removal.Used || !removal.IsStocked)
+            return Error("Card removal already used at this shop");
         if (player.Gold < removal.Cost) return Error("Not enough gold");
 
         try
         {
-            // Run on background thread so card selection can pause (same pattern as event options)
-            var task = Task.Run(() => removal.OnTryPurchaseWrapper(shopInv));
+            // Run on background thread so card selection can pause (same pattern as event options).
+            // Mark the entry used once the purchase actually completes (a card was chosen and
+            // paid for), unless the game already did; a cancelled selection leaves it stocked.
+            var task = Task.Run(async () =>
+            {
+                var bought = await removal.OnTryPurchaseWrapper(shopInv);
+                if (bought && !removal.Used) removal.SetUsed();
+                Log($"Card removal purchase: bought={bought} used={removal.Used} next cost={removal.Cost}");
+                return bought;
+            });
             _parkedTask = task;
             for (int i = 0; i < 100; i++)
             {
@@ -4202,7 +4215,9 @@ public class RunSimulator
             ["cards"] = cards,
             ["relics"] = relics,
             ["potions"] = potions,
-            ["card_removal_cost"] = removal?.Cost,
+            // null once this shop's removal is spent, so clients only offer it when it can be bought
+            ["card_removal_cost"] = removal != null && removal.IsStocked && !removal.Used ? removal.Cost : null,
+            ["card_removal_used"] = removal?.Used ?? false,
             ["player"] = PlayerSummary(player),
         };
     }
