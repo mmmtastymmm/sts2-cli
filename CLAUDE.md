@@ -46,4 +46,5 @@ Expected: `Completed: 5/5` for every character.
 
 - `card_select` decision uses key `cards` (not `options`) and action `select_cards` with comma-separated `indices`.
 - `AnyEnemy` cards/potions require `target_index` when ≥2 enemies are alive; with a single alive enemy the adapter auto-targets. `target_index` counts alive enemies only (the same order as `enemies[].index`), and an explicit index out of that range is an error, never a retarget.
+- `leave_event` leaves the current event without choosing and goes to the map (errors outside an event). Used by training setups that replace the opening Neow choice.
 - `enter_room` resets reward and event tracking the same way `select_map_node` does, so a room entered with it never shows the previous room's reward.

@@ -169,6 +169,9 @@ class Program
             case "get_map":
                 return sim.GetFullMap();
 
+            case "leave_event":
+                return sim.LeaveEvent();
+
             case "set_player":
             {
                 var args = new Dictionary<string, JsonElement>();

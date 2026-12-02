@@ -3874,6 +3874,26 @@ public class RunSimulator
         };
     }
 
+    /// <summary>
+    /// Leave the current event without choosing anything and go to the map.
+    /// For training setups that replace the opening Neow choice with their own
+    /// start (sts2-rl practice decks): the run continues exactly as if the
+    /// event had finished. Refused outside an event room.
+    /// </summary>
+    public Dictionary<string, object?> LeaveEvent()
+    {
+        try
+        {
+            if (_runState == null) return Error("No run in progress");
+            if (_runState.CurrentRoom is not EventRoom) return Error("Not in an event");
+            Log("LeaveEvent: leaving the current event for the map");
+            _eventOptionChosen = false;
+            ForceToMap();
+            return _runState.CurrentRoom is MapRoom ? MapSelectState() : DetectDecisionPoint();
+        }
+        catch (Exception ex) { return ErrorWithTrace("LeaveEvent failed", ex); }
+    }
+
     private void ForceToMap()
     {
         try
