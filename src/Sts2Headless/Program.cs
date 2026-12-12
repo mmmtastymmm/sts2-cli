@@ -169,6 +169,33 @@ class Program
             case "get_map":
                 return sim.GetFullMap();
 
+            case "batch":
+            {
+                // Run a list of commands in order and return only the last
+                // result: replaying a run to a position (a "restore") in one
+                // round trip instead of one per command. Stops at the first
+                // error and reports which command failed.
+                Dictionary<string, object?>? last = null;
+                var i = 0;
+                if (cmd.TryGetProperty("cmds", out var cmds))
+                {
+                    foreach (var sub in cmds.EnumerateArray())
+                    {
+                        last = HandleCommand(sim, sub);
+                        if (last != null && last.TryGetValue("type", out var t) &&
+                            string.Equals(t as string, "error", StringComparison.Ordinal))
+                        {
+                            last["batch_index"] = i;
+                            return last;
+                        }
+                        i++;
+                    }
+                }
+                last ??= new Dictionary<string, object?> { ["type"] = "ok" };
+                last["batch_count"] = i;
+                return last;
+            }
+
             case "leave_event":
                 return sim.LeaveEvent();
 

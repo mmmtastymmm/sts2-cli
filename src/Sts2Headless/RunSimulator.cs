@@ -1862,13 +1862,13 @@ public class RunSimulator
             var inv = shopInv;
             var task = Task.Run(() => entry.OnTryPurchaseWrapper(inv));
             _parkedTask = task;
-            for (int i = 0; i < 100; i++)
+            for (int i = 0; i < PollIters; i++)
             {
                 _syncCtx.Pump();
                 if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward) break;
                 if (_pendingBundles != null) break;
                 if (task.IsCompleted) break;
-                Thread.Sleep(10);
+                Thread.Sleep(PollMs);
             }
             if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward || _pendingBundles != null)
             {
@@ -1956,12 +1956,12 @@ public class RunSimulator
                 return bought;
             });
             _parkedTask = task;
-            for (int i = 0; i < 100; i++)
+            for (int i = 0; i < PollIters; i++)
             {
                 _syncCtx.Pump();
                 if (_cardSelector.HasPending) break;
                 if (task.IsCompleted) break;
-                Thread.Sleep(10);
+                Thread.Sleep(PollMs);
             }
             if (_cardSelector.HasPending)
             {
@@ -2027,7 +2027,7 @@ public class RunSimulator
         // needs time to complete the upgrade after card selection resolves.
         if (_runState?.CurrentRoom is RestSiteRoom)
         {
-            Thread.Sleep(200);
+            Settle(200);
             _syncCtx.Pump();
             WaitForActionExecutor();
             // Force to map after SMITH completes (same pattern as HEAL)
@@ -2039,7 +2039,7 @@ public class RunSimulator
         // Extra wait for shop card removal: the purchase task needs to finish
         if (_runState?.CurrentRoom is MerchantRoom)
         {
-            Thread.Sleep(200);
+            Settle(200);
             _syncCtx.Pump();
             WaitForActionExecutor();
             Log("Card selection in shop (card removal), refreshing shop state");
@@ -2794,7 +2794,7 @@ public class RunSimulator
                 // Run on background thread so Smith card selection can pause
                 var task = Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex));
                 _parkedTask = task;
-                for (int i = 0; i < 100; i++)
+                for (int i = 0; i < PollIters; i++)
                 {
                     _syncCtx.Pump();
                     if (_cardSelector.HasPending) break;
@@ -2803,7 +2803,7 @@ public class RunSimulator
                     // not watching for it cost 3.7 s of timeouts per such rest
                     if (_potionWait != null) break;
                     if (task.IsCompleted) break;
-                    Thread.Sleep(10);
+                    Thread.Sleep(PollMs);
                 }
                 if (_cardSelector.HasPending || _potionWait != null)
                 {
@@ -2830,7 +2830,7 @@ public class RunSimulator
                 Log("Rest site: option chosen, settling before re-reading the room");
                 WaitForActionExecutor();
                 _syncCtx.Pump();
-                Thread.Sleep(200);
+                Settle(200);
                 _syncCtx.Pump();
                 WaitForActionExecutor();
                 return DetectDecisionPoint();
@@ -2855,13 +2855,13 @@ public class RunSimulator
                         // Run on thread pool so GetSelectedCards/GetSelectedCardReward can block
                         var task = Task.Run(() => options[optionIndex].Chosen());
                         _parkedTask = task;
-                        for (int i = 0; i < 100; i++)
+                        for (int i = 0; i < PollIters; i++)
                         {
                             _syncCtx.Pump();
                             if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward) break;
                             if (_pendingBundles != null) break;
                             if (task.IsCompleted) break;
-                            Thread.Sleep(10);
+                            Thread.Sleep(PollMs);
                         }
                         if (_cardSelector.HasPending || _potionWait != null || SphereOpen || _cardSelector.HasPendingReward || _pendingBundles != null)
                         {
@@ -3387,6 +3387,26 @@ public class RunSimulator
         };
     }
 
+    // STS2_FAST_SETTLE=1: a fixed post-action wait ends as soon as the game is
+    // quiet (no parked task, executor idle) instead of always sleeping the full
+    // time. For replays (search restores); off by default.
+    private static readonly bool FastSettle = Environment.GetEnvironmentVariable("STS2_FAST_SETTLE") == "1";
+    // Task polling loops: same ~1 s cap either way, finer polls in fast mode.
+    private static readonly int PollMs = FastSettle ? 1 : 10;
+    private static readonly int PollIters = FastSettle ? 1000 : 100;
+    private void Settle(int maxMs)
+    {
+        if (!FastSettle) { Thread.Sleep(maxMs); return; }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxMs)
+        {
+            _syncCtx.Pump();
+            var p = _parkedTask;
+            var busy = (p != null && !p.IsCompleted) || RunManager.Instance.ActionExecutor.IsRunning;
+            if (!busy) break;
+            Thread.Sleep(1);
+        }
+    }
     private Dictionary<string, object?> CombatPlayState(Player player)
     {
         var pcs = player.PlayerCombatState;
