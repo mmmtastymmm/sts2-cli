@@ -7,6 +7,7 @@ namespace Sts2Headless;
 
 class Program
 {
+    private static readonly Dictionary<string, Memento> Snapshots = new();
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -168,6 +169,32 @@ class Program
             }
             case "get_map":
                 return sim.GetFullMap();
+
+            // In-place snapshot/restore of the live game (Memento.cs), for search.
+            case "memento_census":
+                return Memento.Census(sim, cmd.TryGetProperty("top", out var ct) ? ct.GetInt32() : 40);
+            case "state_hash":
+                return new Dictionary<string, object?> { ["type"] = "ok", ["hash"] = Memento.Hash(sim) };
+            case "snapshot":
+            {
+                var slot = cmd.TryGetProperty("slot", out var ss) ? ss.GetString() ?? "0" : "0";
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                Snapshots[slot] = Memento.Take(sim);
+                return new Dictionary<string, object?> { ["type"] = "ok", ["slot"] = slot,
+                    ["objects"] = Snapshots[slot].ObjectCount, ["ms"] = sw.Elapsed.TotalMilliseconds };
+            }
+            case "restore":
+            {
+                var slot = cmd.TryGetProperty("slot", out var rs2) ? rs2.GetString() ?? "0" : "0";
+                if (!Snapshots.TryGetValue(slot, out var m))
+                    return new Dictionary<string, object?> { ["type"] = "error", ["message"] = $"no snapshot in slot {slot}" };
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                m.Restore();
+                var ms = sw.Elapsed.TotalMilliseconds;
+                var st = sim.AfterMementoRestore();
+                st["restore_ms"] = ms;
+                return st;
+            }
 
             case "batch":
             {

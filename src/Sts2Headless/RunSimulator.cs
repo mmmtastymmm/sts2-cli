@@ -2971,6 +2971,18 @@ public class RunSimulator
 
     #region Decision Point Detection
 
+    /// <summary>The current decision state (used after a memento restore).</summary>
+    public Dictionary<string, object?> CurrentState() => DetectDecisionPoint();
+
+    /// <summary>After Memento.Restore: restart the turn loop on the game's sync context and settle.</summary>
+    public Dictionary<string, object?> AfterMementoRestore()
+    {
+        SynchronizationContext.SetSynchronizationContext(_syncCtx);
+        Memento.RestartTurnLoop();
+        _syncCtx.Pump();
+        return DetectDecisionPoint();
+    }
+
     private Dictionary<string, object?> DetectDecisionPoint()
     {
         if (_runState == null)
