@@ -2974,6 +2974,32 @@ public class RunSimulator
     /// <summary>The current decision state (used after a memento restore).</summary>
     public Dictionary<string, object?> CurrentState() => DetectDecisionPoint();
 
+    /// <summary>Why a memento snapshot cannot be taken now (null if it can): a
+    /// background game task is waiting on an answer, and a restore cannot rewind
+    /// a running task.</summary>
+    public string? MementoBlocker()
+    {
+        if (_cardSelector.HasPending) return "a card selection is pending";
+        if (_cardSelector.HasPendingReward) return "a card reward selection is pending";
+        if (_potionWait != null) return "a potion/relic question is pending";
+        if (_pendingBundles != null) return "a bundle selection is pending";
+        if (SphereOpen) return "the crystal sphere is open";
+        if (_parkedTask != null && !_parkedTask.IsCompleted) return "a background game task is running";
+        return null;
+    }
+
+    /// <summary>Before Memento.Restore: end whatever a rollout left waiting (a card
+    /// selection's background task), so nothing keeps running against the
+    /// restored state.</summary>
+    public void ReleasePendingForRestore()
+    {
+        SynchronizationContext.SetSynchronizationContext(_syncCtx);
+        if (_cardSelector.HasPending) _cardSelector.CancelPending();
+        _syncCtx.Pump();
+        JoinParkedTask(1000);
+        _syncCtx.Pump();
+    }
+
     /// <summary>After Memento.Restore: restart the turn loop on the game's sync context and settle.</summary>
     public Dictionary<string, object?> AfterMementoRestore()
     {

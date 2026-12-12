@@ -178,6 +178,9 @@ class Program
             case "snapshot":
             {
                 var slot = cmd.TryGetProperty("slot", out var ss) ? ss.GetString() ?? "0" : "0";
+                var blocker = sim.MementoBlocker();
+                if (blocker != null)
+                    return new Dictionary<string, object?> { ["type"] = "error", ["message"] = $"cannot snapshot now: {blocker}" };
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 Snapshots[slot] = Memento.Take(sim);
                 return new Dictionary<string, object?> { ["type"] = "ok", ["slot"] = slot,
@@ -189,6 +192,7 @@ class Program
                 if (!Snapshots.TryGetValue(slot, out var m))
                     return new Dictionary<string, object?> { ["type"] = "error", ["message"] = $"no snapshot in slot {slot}" };
                 var sw = System.Diagnostics.Stopwatch.StartNew();
+                sim.ReleasePendingForRestore();
                 m.Restore();
                 var ms = sw.Elapsed.TotalMilliseconds;
                 var st = sim.AfterMementoRestore();
